@@ -1,49 +1,60 @@
-// Persistent worker thread for parallel Pokémon TCG self-play, TD(λ) gradient computation,
-// and paired mirror-match tournament evaluation.
+// Persistent worker thread for AlphaZero-style self-play data generation
+// and paired mirror-match evaluation (including head-to-head vs v2 baseline!).
 import { parentPort } from 'node:worker_threads';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { PRESET_DECKS, expandDeck } from '../shared/cards.js';
 import { applyAction, createGame, legalActions } from '../shared/engine.js';
 import { chooseAiAction } from '../shared/ai.js';
-import { NUM_FEATURES, accumGrad, createAdam, extractFeatures, forwardNet, unpackNet } from '../shared/value-net.js';
+import { NUM_FEATURES, extractFeatures, forwardNet, unpackNet } from '../shared/value-net.js';
 
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DECK_KEYS = Object.keys(PRESET_DECKS);
 const EXPANDED = Object.fromEntries(DECK_KEYS.map((k) => [k, expandDeck(PRESET_DECKS[k].cards)]));
 
-function playSelfPlayBatch({ weights, games, seedBase, beamWidth, maxDepth, noise, lambda = 0.75 }) {
-  const net = unpackNet(weights);
-  const opt = createAdam(net);
-  let totalSamples = 0;
-  let totalLoss = 0;
-  let totalTurns = 0;
-  let finished = 0;
+let v2Chooser = null;
+const v2Path = path.join(ROOT, 'data', 'baseline-v2', 'ai.js');
+if (existsSync(v2Path)) {
+  const mod = await import(pathToFileURL(v2Path).href);
+  v2Chooser = mod.chooseAiAction;
+}
 
-  const cfg = { net, beamWidth, maxDepth, counterLookahead: false, noise, useBossCombo: true, useComboSearch: true };
+/** Generate full self-play trajectories and pack (features, TD-lambda targets, weights) into transferable Float32Arrays. */
+function generateSelfPlay({ weights, games, seedBase, cfg, lambda = 0.80, mcBlend = 0.55 }) {
+  const net = unpackNet(weights);
+  const runCfg = { ...cfg, net };
+
+  const featChunks = [];
+  const tgtList = [];
+  const wtList = [];
+  let finished = 0;
+  let totalTurns = 0;
 
   for (let g = 0; g < games; g++) {
     const d0 = DECK_KEYS[(seedBase + g) % DECK_KEYS.length];
-    const d1 = DECK_KEYS[(seedBase + g * 3 + 1) % DECK_KEYS.length];
+    const d1 = DECK_KEYS[(seedBase + g * 3 + (g % 2)) % DECK_KEYS.length];
     let s = createGame({
-      seed: (seedBase * 1009 + g * 7919) | 0,
+      seed: (seedBase * 1009 + g * 7919 + 31) | 0,
       players: [{ name: 'P0', deck: EXPANDED[d0] }, { name: 'P1', deck: EXPANDED[d1] }],
       silent: true,
     });
 
     const traj = [[], []];
-    let lastTurnRecorded = -1;
+    let lastTurn = -1;
     let steps = 0;
 
     while (s.phase !== 'gameover' && steps < 900) {
       const p = s.prompts.length ? s.prompts[0].player : s.phase === 'setup' ? (s.players[0].setupDone ? 1 : 0) : s.current;
-      // Record state features once per turn right before the active player acts
-      if (s.phase === 'playing' && !s.prompts.length && s.turn !== lastTurnRecorded) {
-        lastTurnRecorded = s.turn;
+      if (s.phase === 'playing' && !s.prompts.length && s.turn !== lastTurn) {
+        lastTurn = s.turn;
         for (const side of [0, 1]) {
           const feat = extractFeatures(s, side);
           const val = forwardNet(net, feat);
           traj[side].push({ feat, val });
         }
       }
-      const act = chooseAiAction(s, p, 'medium', cfg);
+      const act = chooseAiAction(s, p, 'hard', runCfg);
       if (!act) break;
       const r = applyAction(s, p, act, { mutate: true });
       if (!r.ok) break;
@@ -55,33 +66,34 @@ function playSelfPlayBatch({ weights, games, seedBase, beamWidth, maxDepth, nois
     finished++;
     totalTurns += s.turn;
 
-    // Compute TD(λ) targets backward from final game outcome z in {-1, 0, +1}
     for (const side of [0, 1]) {
       const z = s.winner === side ? 1.0 : s.winner === 1 - side ? -1.0 : 0.0;
       const list = traj[side];
       let G = z;
       for (let t = list.length - 1; t >= 0; t--) {
-        // Weight later turns slightly higher while keeping strong early-turn signal
-        const recency = 0.55 + 0.45 * ((t + 1) / Math.max(1, list.length));
-        totalLoss += accumGrad(net, opt, list[t].feat, G, recency);
-        totalSamples++;
+        const target = mcBlend * z + (1 - mcBlend) * G;
+        const recency = 0.5 + 0.5 * ((t + 1) / Math.max(1, list.length));
+        featChunks.push(list[t].feat);
+        tgtList.push(target);
+        wtList.push(recency);
         G = (1 - lambda) * list[t].val + lambda * G;
       }
     }
   }
 
+  const n = tgtList.length;
+  const features = new Float32Array(n * NUM_FEATURES);
+  const targets = new Float32Array(n);
+  const sampleWeights = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    features.set(featChunks[i], i * NUM_FEATURES);
+    targets[i] = tgtList[i];
+    sampleWeights[i] = wtList[i];
+  }
+
   return {
-    grad: {
-      wLin: opt.g.wLin,
-      w1: opt.g.w1,
-      b1: opt.g.b1,
-      w2: opt.g.w2,
-      b2: opt.g.b2,
-    },
-    samples: totalSamples,
-    loss: totalLoss,
-    finished,
-    totalTurns,
+    res: { features, targets, sampleWeights, count: n, finished, totalTurns },
+    transfer: [features.buffer, targets.buffer, sampleWeights.buffer],
   };
 }
 
@@ -92,14 +104,20 @@ function randomBotAction(s, p) {
   return acts[Math.floor(Math.random() * acts.length)];
 }
 
-/** Play paired mirror games between player A config and player B config (swapping seats per seed!). */
+/** Play paired mirror games between player A and player B (swapping seats on identical seeds). */
 function evalMatchupBatch({ playerA, playerB, pairs, seedBase }) {
   const netA = playerA.weights ? unpackNet(playerA.weights) : null;
   const netB = playerB.weights ? unpackNet(playerB.weights) : null;
-  const cfgA = playerA.mode === 'random' ? null : { ...playerA.cfg, net: netA };
-  const cfgB = playerB.mode === 'random' ? null : { ...playerB.cfg, net: netB };
+  const cfgA = playerA.cfg ? { ...playerA.cfg, net: netA } : null;
+  const cfgB = playerB.cfg ? { ...playerB.cfg, net: netB } : null;
 
   let winsA = 0, winsB = 0, draws = 0;
+
+  const pickAct = (pl, cfg, s, p) => {
+    if (pl.mode === 'random') return randomBotAction(s, p);
+    if (pl.mode === 'v2_baseline' && v2Chooser) return v2Chooser(s, p, pl.diff || 'hard');
+    return chooseAiAction(s, p, pl.diff || 'hard', cfg);
+  };
 
   for (let i = 0; i < pairs; i++) {
     const dk = DECK_KEYS[(seedBase + i) % DECK_KEYS.length];
@@ -115,11 +133,7 @@ function evalMatchupBatch({ playerA, playerB, pairs, seedBase }) {
       while (s.phase !== 'gameover' && steps < 1000) {
         const p = s.prompts.length ? s.prompts[0].player : s.phase === 'setup' ? (s.players[0].setupDone ? 1 : 0) : s.current;
         const isA = swap ? (p === 1) : (p === 0);
-        const pl = isA ? playerA : playerB;
-        const cfg = isA ? cfgA : cfgB;
-        const act = pl.mode === 'random'
-          ? randomBotAction(s, p)
-          : chooseAiAction(s, p, pl.diff || 'medium', cfg);
+        const act = pickAct(isA ? playerA : playerB, isA ? cfgA : cfgB, s, p);
         if (!act) break;
         const r = applyAction(s, p, act, { mutate: true });
         if (!r.ok) break;
@@ -137,15 +151,17 @@ function evalMatchupBatch({ playerA, playerB, pairs, seedBase }) {
     }
   }
 
-  return { winsA, winsB, draws };
+  return { res: { winsA, winsB, draws }, transfer: [] };
 }
 
 parentPort.on('message', (msg) => {
   try {
     if (msg.cmd === 'selfplay') {
-      parentPort.postMessage({ id: msg.id, ok: true, res: playSelfPlayBatch(msg) });
+      const { res, transfer } = generateSelfPlay(msg);
+      parentPort.postMessage({ id: msg.id, ok: true, res }, transfer);
     } else if (msg.cmd === 'eval') {
-      parentPort.postMessage({ id: msg.id, ok: true, res: evalMatchupBatch(msg) });
+      const { res, transfer } = evalMatchupBatch(msg);
+      parentPort.postMessage({ id: msg.id, ok: true, res }, transfer);
     }
   } catch (err) {
     parentPort.postMessage({ id: msg.id, ok: false, error: err.stack || err.message });

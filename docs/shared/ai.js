@@ -1,21 +1,31 @@
-// Multi-difficulty Neural Value + Turn-Combo Search AI for Pokémon TCG Private Arena.
+// Multi-difficulty Neural Value + Full-Turn Combo Search + Counter-Lookahead AI.
 // Strictly information-set safe: never peeks at opponent's hidden hand, deck, or Prizes,
 // and never peeks at future deck draws or future live coin flips during search.
 import { CARDS, PRESET_DECKS, isBasicCreature, isCreature, isEnergy, isEvolution, isTrainer, stage2BasicName } from './cards.js';
-import { MAX_BENCH, applyAction, canPayCost, computeModifiedDamage, energyTypes, fastCloneState, legalActions } from './engine.js';
-import { evaluateState, maxUsableDamage, unpackNet } from './value-net.js';
+import { MAX_BENCH, applyAction, canPayCost, energyTypes, fastCloneState, legalActions } from './engine.js';
+import { evaluateState, unpackNet } from './value-net.js';
 import { AI_WEIGHTS } from './ai-weights.js';
 
 export const AI_DIFFICULTIES = {
   easy: { id: 'easy', label: 'Rookie', subtitle: 'Casual & friendly', delayMs: 620 },
   medium: { id: 'medium', label: 'Gym Leader', subtitle: 'Trained neural AI', delayMs: 560 },
-  hard: { id: 'hard', label: 'Champion', subtitle: 'Neural + combo search', delayMs: 480 },
+  hard: { id: 'hard', label: 'Champion', subtitle: 'Apex neural + search', delayMs: 460 },
 };
 
 const TIER_CONFIG = {
-  easy:   { beamWidth: 1, maxDepth: 1, counterLookahead: false, noise: 0.22, useBossCombo: false, useComboSearch: false },
-  medium: { beamWidth: 4, maxDepth: 3, counterLookahead: false, noise: 0.03, useBossCombo: true,  useComboSearch: true },
-  hard:   { beamWidth: 9, maxDepth: 5, counterLookahead: true,  noise: 0.0,  useBossCombo: true,  useComboSearch: true },
+  easy: {
+    beamWidth: 1, maxDepth: 1, counterLookahead: false, counterPlusEnergy: false,
+    noise: 0.24, useBossCombo: false, useComboSearch: false, neuralSetup: false, neuralSearchPick: false,
+  },
+  medium: {
+    beamWidth: 4, maxDepth: 3, counterLookahead: false, counterPlusEnergy: false,
+    noise: 0.03, useBossCombo: true, useComboSearch: true, neuralSetup: false, neuralSearchPick: false,
+  },
+  hard: {
+    beamWidth: 14, maxDepth: 6, counterLookahead: true, counterPlusEnergy: true,
+    noise: 0.0, useBossCombo: true, useComboSearch: true, neuralSetup: true, neuralSearchPick: true,
+    diverseBeam: true, smartDrawPriority: true,
+  },
 };
 
 const LOADED_NETS = {
@@ -52,18 +62,22 @@ function slotsOf(s, p) {
   return out;
 }
 
-/** Score a Basic Pokémon for opening Active spot during setup. */
-function scoreOpeningActive(c) {
-  let sc = c.hp * 0.8;
+function scoreOpeningActive(c, handCards = []) {
+  let sc = c.hp * 0.85;
   const minCost = c.attacks.length ? Math.min(...c.attacks.map((a) => a.cost.length)) : 3;
-  if (minCost === 1) sc += 30;
-  sc -= c.retreat * 10;
-  if (c.hp <= 50) sc -= 35;
+  if (minCost === 1) sc += 32;
+  sc -= c.retreat * 12;
+  if (c.hp <= 50) sc -= 40;
+  // Protect Stage-2 Basics on the Bench if we hold their evolution/Rare Candy and have another sturdy starter
+  const hasMatchingEvo = handCards.some((h) => h.evolvesFrom === c.name || (h.stage === 2 && stage2BasicName(h) === c.name));
+  if (hasMatchingEvo && c.hp <= 70) sc -= 18;
+  // Bonus if we hold matching energy for a 1-energy attack
+  if (handCards.some((h) => isEnergy(h) && (h.provides.includes(c.type) || c.type === 'colorless'))) sc += 14;
   if (c.id === 'mew' || c.id === 'scyther' || c.id === 'hitmonchan' || c.id === 'lapras' || c.id === 'mewtwo' || c.id === 'zapdos') sc += 25;
   return sc;
 }
 
-/** Fast heuristic opponent promotion during search (only uses opponent's public Bench). */
+/** Fast opponent promotion during search (strictly uses opponent's public Bench). */
 function resolveOppPromotes(s, oppP, net) {
   let guard = 0;
   while (s.phase === 'playing' && s.prompts.length && guard++ < 4) {
@@ -107,26 +121,28 @@ function resolveSelfPrompts(s, p, net) {
 
 /**
  * Evaluate a state right after our turn ends, optionally simulating opponent's best
- * visible-board counter-attack (strictly public board, zero hidden-hand peeking!).
+ * visible-board counter-attack (including +1 anticipated Energy attachment from hand!).
  */
-function scoreEndOfTurn(sAfter, p, net, counterLookahead) {
+function scoreEndOfTurn(sAfter, p, net, cfg) {
   if (sAfter.phase === 'gameover') {
     if (sAfter.winner === p) return 10.0;
     if (sAfter.winner === 1 - p) return -10.0;
     return 0.0;
   }
   const baseVal = evaluateState(sAfter, p, net);
-  if (!counterLookahead) return baseVal;
+  if (!cfg.counterLookahead) return baseVal;
 
   const oppP = 1 - p;
   if (sAfter.current !== oppP || sAfter.phase !== 'playing') return baseVal;
-
   const O = sAfter.players[oppP];
   if (!O.active) return baseVal;
 
-  // Test opponent's visible attacks (and free/1-energy bench pivot attacks)
-  let worstForMe = baseVal;
-  const testOppAction = (st, action) => {
+  let worstNow = baseVal;
+  let worstPlusEn = baseVal;
+  let oppCouldNow = false;
+  let oppCouldPlus = false;
+
+  const evalReply = (st, action, isPlus) => {
     const sim = fastCloneState(st, { silent: true });
     sim.rng = 0x7f4a7c15;
     const r = applyAction(sim, oppP, action, { mutate: true });
@@ -136,48 +152,66 @@ function scoreEndOfTurn(sAfter, p, net, counterLookahead) {
     const v = r.state.phase === 'gameover'
       ? (r.state.winner === p ? 10.0 : r.state.winner === oppP ? -10.0 : 0.0)
       : evaluateState(r.state, p, net);
-    if (v < worstForMe) worstForMe = v;
+    if (isPlus) { oppCouldPlus = true; if (v < worstPlusEn) worstPlusEn = v; }
+    else { oppCouldNow = true; if (v < worstNow) worstNow = v; }
   };
 
-  // 1. Direct attacks from opponent's Active
   const actCard = top(sAfter, O.active);
   const actEn = slotEnergy(sAfter, O.active);
-  let oppCouldAttack = false;
-  if (O.active.special !== 'asleep' && O.active.special !== 'paralyzed' && O.active.noAttackTurn !== sAfter.turn) {
+  const canActOpp = O.active.special !== 'asleep' && O.active.special !== 'paralyzed' && O.active.noAttackTurn !== sAfter.turn;
+
+  // 1. Direct attacks opponent already has Energy for
+  if (canActOpp) {
     actCard.attacks.forEach((at, i) => {
-      if (canPayCost(actEn, at.cost)) {
-        oppCouldAttack = true;
-        testOppAction(sAfter, { type: 'attack', index: i });
-      }
+      if (canPayCost(actEn, at.cost)) evalReply(sAfter, { type: 'attack', index: i }, false);
     });
   }
 
-  // 2. Free or 1-energy retreat to a Benched attacker (if opponent has bench & can retreat)
-  if (O.bench.length && actCard.retreat <= 1 && actEn.length >= actCard.retreat
-    && O.active.special !== 'asleep' && O.active.special !== 'paralyzed') {
-    for (let bi = 0; bi < O.bench.length; bi++) {
-      const bCard = top(sAfter, O.bench[bi]);
-      const bEn = slotEnergy(sAfter, O.bench[bi]);
-      const canHit = bCard.attacks.some((at) => canPayCost(bEn, at.cost));
-      if (!canHit) continue;
-      const simRet = fastCloneState(sAfter, { silent: true });
-      simRet.rng = 0x31415926;
-      const rr = applyAction(simRet, oppP, { type: 'retreat', to: bi }, { mutate: true });
-      if (!rr.ok) continue;
-      bCard.attacks.forEach((at, ai) => {
-        if (canPayCost(bEn, at.cost)) {
-          oppCouldAttack = true;
-          testOppAction(rr.state, { type: 'attack', index: ai });
+  // 2. Attacks opponent unlocks with +1 matching Energy attachment next turn! (Strictly public type info!)
+  if (cfg.counterPlusEnergy && canActOpp && O.hand.length >= 1) {
+    const enId = actCard.type === 'colorless' ? 'energy-fire' : `energy-${actCard.type}`;
+    const plusEn = actEn.concat(CARDS[enId].provides);
+    const unlocksExtra = actCard.attacks.some((at) => !canPayCost(actEn, at.cost) && canPayCost(plusEn, at.cost));
+    if (unlocksExtra) {
+      const simPlus = fastCloneState(sAfter, { silent: true });
+      const ghostUid = '__opp_en__';
+      simPlus.cards = { ...simPlus.cards, [ghostUid]: enId };
+      simPlus.players[oppP].active.energy.push(ghostUid);
+      actCard.attacks.forEach((at, i) => {
+        if (!canPayCost(actEn, at.cost) && canPayCost(plusEn, at.cost)) {
+          evalReply(simPlus, { type: 'attack', index: i }, true);
         }
       });
     }
   }
 
-  if (!oppCouldAttack) return baseVal;
-  return baseVal * 0.35 + worstForMe * 0.65;
+  // 3. Retreat to a Benched attacker already powered up (up to retreat cost 2 if opponent has the energy)
+  const maxRet = cfg.diverseBeam ? 2 : 1;
+  if (O.bench.length && actCard.retreat <= maxRet && actEn.length >= actCard.retreat
+    && O.active.special !== 'asleep' && O.active.special !== 'paralyzed') {
+    for (let bi = 0; bi < O.bench.length; bi++) {
+      const bCard = top(sAfter, O.bench[bi]);
+      const bEn = slotEnergy(sAfter, O.bench[bi]);
+      if (!bCard.attacks.some((at) => canPayCost(bEn, at.cost))) continue;
+      const simRet = fastCloneState(sAfter, { silent: true });
+      simRet.rng = 0x31415926;
+      const rr = applyAction(simRet, oppP, { type: 'retreat', to: bi }, { mutate: true });
+      if (!rr.ok) continue;
+      bCard.attacks.forEach((at, ai) => {
+        if (canPayCost(bEn, at.cost)) evalReply(rr.state, { type: 'attack', index: ai }, false);
+      });
+    }
+  }
+
+  if (!oppCouldNow && !oppCouldPlus) return baseVal;
+  const replyNow = oppCouldNow ? worstNow : baseVal;
+  if (!oppCouldPlus) return baseVal * 0.32 + replyNow * 0.68;
+  // Probability opponent has a matching Energy in hand scales with hand size (~0.45..0.75)
+  const pHasEn = Math.min(0.75, 0.3 + O.hand.length * 0.08);
+  const expectedReply = (1 - pHasEn) * replyNow + pHasEn * Math.min(replyNow, worstPlusEn);
+  return baseVal * 0.30 + expectedReply * 0.70;
 }
 
-/** Compact board+hand signature to deduplicate equivalent states inside turn beam search. */
 function stateSig(s, p) {
   const P = s.players[p];
   const O = s.players[1 - p];
@@ -185,11 +219,10 @@ function stateSig(s, p) {
   return `${s.flags.energy ? 1 : 0}${s.flags.supporter ? 1 : 0}${s.flags.retreated ? 1 : 0}|${slotSig(P.active)}|${P.bench.map(slotSig).join(',')}|${slotSig(O.active)}|${O.bench.map(slotSig).join(',')}|${P.hand.length}`;
 }
 
-/** Is an action a tactical (non-deck-peeking) move eligible for full-turn beam search? */
 const TACTICAL_TRAINERS = new Set(['rare-candy', 'potion', 'full-heal', 'switch', 'boss-orders', 'pokemon-center-lady']);
 const DRAW_ABILITIES = new Set(['psychicDraw', 'airMail']);
 
-function tacticalCandidates(s, p, { useBossCombo = true } = {}) {
+function tacticalCandidates(s, p, { useBossCombo = true, allowSupporters = true } = {}) {
   const legal = legalActions(s, p);
   const out = [];
   const seenKey = new Set();
@@ -198,6 +231,7 @@ function tacticalCandidates(s, p, { useBossCombo = true } = {}) {
     if (a.type === 'playTrainer') {
       const id = s.cards[a.uid];
       if (!TACTICAL_TRAINERS.has(id)) continue;
+      if (card(s, a.uid).sub === 'supporter' && !allowSupporters) continue;
       if (id === 'boss-orders' && !useBossCombo) continue;
       const k = `tr:${id}`;
       if (seenKey.has(k)) continue;
@@ -229,7 +263,6 @@ function tacticalCandidates(s, p, { useBossCombo = true } = {}) {
   return out;
 }
 
-/** Check if an attack involves coin flips so we average two opposite seeds during search. */
 function isRandomAttack(s, p, atkIdx) {
   const act = s.players[p].active;
   if (!act) return false;
@@ -238,7 +271,6 @@ function isRandomAttack(s, p, atkIdx) {
   return !!at?.fx.some((f) => f.flip || f.k === 'flipBonus' || f.k === 'flipBonusMulti' || f.k === 'multiFlip' || f.k === 'thrash' || f.k === 'flipFail');
 }
 
-/** Expand a single tactical action (including branching on any immediate self prompt). */
 function expandTactical(s, p, action, net) {
   const sim = fastCloneState(s, { silent: true });
   sim.rng = 0x13579bdf ^ (s.turn * 2654435761);
@@ -247,7 +279,6 @@ function expandTactical(s, p, action, net) {
   const st = r.state;
   if (st.phase === 'gameover') return [{ state: st, ended: true }];
 
-  // If action created a self prompt (Boss's Orders, Switch, Potion, Rain Dance, Cursed Shadow, Rare Candy, Snipe)
   if (st.prompts.length && st.prompts[0].player === p) {
     const pr = st.prompts[0];
     const results = [];
@@ -270,15 +301,14 @@ function expandTactical(s, p, action, net) {
 }
 
 /**
- * Full-Turn Combo Beam Search: searches multi-action turn sequences (e.g. Rare Candy +
- * Attach Energy + Retreat/Switch + Boss's Orders + Attack) and scores terminal end-of-turn
- * boards using the trained Neural Value Network + optional Opponent Counter-Lookahead.
+ * Full-Turn Combo Beam Search: explores multi-action sequences (Rare Candy + Evolve +
+ * Attach Energy + Retreat/Switch + Boss's Orders + Heal + Attack) and scores terminal
+ * boards using the trained Neural Value Network + Opponent Counter-Lookahead.
  */
-function searchBestTurn(s, p, net, cfg) {
-  const { beamWidth, maxDepth, counterLookahead, useBossCombo, noise } = cfg;
+function searchBestTurn(s, p, net, cfg, { allowSupporters = true } = {}) {
+  const { beamWidth, maxDepth, useBossCombo, noise } = cfg;
   let bestFirst = null;
   let bestScore = -1e9;
-  const terminalOptions = [];
 
   let beam = [{ state: s, firstAction: null, score: evaluateState(s, p, net) }];
 
@@ -287,13 +317,12 @@ function searchBestTurn(s, p, net, cfg) {
     const seen = new Set();
 
     for (const node of beam) {
-      const cands = tacticalCandidates(node.state, p, { useBossCombo });
+      const cands = tacticalCandidates(node.state, p, { useBossCombo, allowSupporters });
       for (const a of cands) {
         const first = node.firstAction || a;
         const isTerminalAct = a.type === 'attack' || a.type === 'endTurn';
 
         if (isTerminalAct) {
-          // For coin-flip attacks, average 2 opposite seeds for unbiased EV (never peeks at real RNG!)
           const seeds = a.type === 'attack' && isRandomAttack(node.state, p, a.index)
             ? [0x11111111, 0x88888888]
             : [0x13579bdf];
@@ -306,24 +335,20 @@ function searchBestTurn(s, p, net, cfg) {
             if (!r.ok) continue;
             resolveSelfPrompts(r.state, p, net);
             resolveOppPromotes(r.state, 1 - p, net);
-            totalVal += scoreEndOfTurn(r.state, p, net, counterLookahead);
+            totalVal += scoreEndOfTurn(r.state, p, net, cfg);
             count++;
           }
           if (!count) continue;
           let val = totalVal / count;
-          // Tiny tie-breaker: prefer shorter winning sequences & attacking over needless passing
           val -= depth * 0.002;
           if (a.type === 'endTurn') val -= 0.004;
           if (noise > 0) val += (Math.random() - 0.5) * noise;
-          terminalOptions.push({ first, val, isLethal: val >= 9.0 });
           if (val > bestScore) { bestScore = val; bestFirst = first; }
           continue;
         }
 
-        // Skip expanding intermediate actions on final depth (except attacks/endTurn above)
         if (depth === maxDepth - 1) continue;
 
-        // Avoid needless Magnezone self-KO
         if (a.type === 'useAbility') {
           const sl = a.target === 'active' ? node.state.players[p].active : node.state.players[p].bench[+a.target.split(':')[1]];
           if (top(node.state, sl).ability?.key === 'magneticCircuit' && top(node.state, sl).hp - sl.damage <= 30) continue;
@@ -332,15 +357,13 @@ function searchBestTurn(s, p, net, cfg) {
         const expanded = expandTactical(node.state, p, a, net);
         for (const ex of expanded) {
           if (ex.ended) {
-            const val = scoreEndOfTurn(ex.state, p, net, counterLookahead) - depth * 0.002;
-            terminalOptions.push({ first, val, isLethal: val >= 9.0 });
+            const val = scoreEndOfTurn(ex.state, p, net, cfg) - depth * 0.002;
             if (val > bestScore) { bestScore = val; bestFirst = first; }
           } else {
             const sig = stateSig(ex.state, p);
             if (seen.has(sig)) continue;
             seen.add(sig);
-            const midScore = evaluateState(ex.state, p, net);
-            nextBeam.push({ state: ex.state, firstAction: first, score: midScore });
+            nextBeam.push({ state: ex.state, firstAction: first, score: evaluateState(ex.state, p, net) });
           }
         }
       }
@@ -348,13 +371,29 @@ function searchBestTurn(s, p, net, cfg) {
 
     if (!nextBeam.length) break;
     nextBeam.sort((a, b) => b.score - a.score);
-    beam = nextBeam.slice(0, beamWidth);
+    if (cfg.diverseBeam && nextBeam.length > beamWidth) {
+      // Reserve up to 3 slots for combo-starter branches (retreat / switch / boss-orders / rare-candy)
+      // whose intermediate score may dip temporarily before the finishing KO!
+      const chosen = nextBeam.slice(0, beamWidth - 3);
+      const chosenSet = new Set(chosen);
+      const comboStarters = nextBeam.filter((n) => !chosenSet.has(n)
+        && (n.firstAction?.type === 'retreat'
+          || (n.firstAction?.type === 'playTrainer' && ['switch', 'boss-orders', 'rare-candy'].includes(s.cards[n.firstAction.uid]))));
+      for (const c of comboStarters.slice(0, 3)) { chosen.push(c); chosenSet.add(c); }
+      for (const n of nextBeam) {
+        if (chosen.length >= beamWidth) break;
+        if (!chosenSet.has(n)) { chosen.push(n); chosenSet.add(n); }
+      }
+      beam = chosen;
+    } else {
+      beam = nextBeam.slice(0, beamWidth);
+    }
   }
 
   return { action: bestFirst, score: bestScore, isLethal: bestScore >= 9.0 };
 }
 
-// ───────────────────────────── prompt decisions (Value-Net powered!) ─────────────────────────────
+// ───────────────────────────── prompt decisions ─────────────────────────────
 function answerPrompt(s, p, pr, net, cfg) {
   const P = s.players[p];
   const opts = pr.options;
@@ -375,28 +414,51 @@ function answerPrompt(s, p, pr, net, cfg) {
         for (const t of at.cost) if (t !== 'colorless') neededTypes.set(t, (neededTypes.get(t) || 0) + w);
       }
     }
-    const scored = opts.map((o) => {
-      const c = card(s, o.key);
+
+    // Deduplicate identical card IDs so neural evaluation is ultra-fast
+    const byId = new Map();
+    for (const o of opts) {
+      const id = s.cards[o.key];
+      if (!byId.has(id)) byId.set(id, []);
+      byId.get(id).push(o.key);
+    }
+
+    const scoredIds = [];
+    for (const [id, keys] of byId.entries()) {
+      const c = CARDS[id];
       let sc = 10;
       if (isEnergy(c)) sc += (neededTypes.get(c.type) || 0) * 15 + c.provides.length * 10;
       else if (isEvolution(c)) {
-        if (inPlayNames.has(c.evolvesFrom)) sc += 150 + c.stage * 35;
-        if (c.stage === 2 && hasCandy && inPlayNames.has(stage2BasicName(c))) sc += 200;
+        if (inPlayNames.has(c.evolvesFrom)) sc += 155 + c.stage * 35;
+        if (c.stage === 2 && hasCandy && inPlayNames.has(stage2BasicName(c))) sc += 210;
         sc += c.hp * 0.4;
       } else if (isBasicCreature(c)) {
-        if (handEvoTargets.has(c.name)) sc += 100;
+        if (handEvoTargets.has(c.name)) sc += 105;
         sc += c.hp * 0.7 + (c.holo ? 30 : 0);
         if (c.id === 'magikarp' && !P.hand.some((u) => s.cards[u] === 'gyarados')) sc -= 45;
       }
+
+      // On Champion, also evaluate actual neural value gain from adding this card to hand!
+      if (cfg.neuralSearchPick && pr.max === 1) {
+        const sim = fastCloneState(s, { silent: true });
+        sim.rng = 0x42424242;
+        const r = applyAction(sim, p, { type: 'respond', id: pr.id, choices: [keys[0]] }, { mutate: true });
+        if (r.ok) {
+          const quick = searchBestTurn(r.state, p, net, { ...cfg, beamWidth: 3, maxDepth: 2, counterLookahead: false });
+          sc += quick.score * 160;
+        }
+      }
+
       if (cfg.noise > 0) sc += (Math.random() - 0.5) * cfg.noise * 120;
-      return { key: o.key, sc };
-    }).sort((a, b) => b.sc - a.sc);
-    const takeCount = Math.min(pr.max, scored.length);
-    return { type: 'respond', id: pr.id, choices: scored.slice(0, takeCount).map((x) => x.key) };
+      scoredIds.push({ keys, sc });
+    }
+    scoredIds.sort((a, b) => b.sc - a.sc);
+    const flat = scoredIds.flatMap((x) => x.keys);
+    const takeCount = Math.min(pr.max, flat.length);
+    return { type: 'respond', id: pr.id, choices: flat.slice(0, takeCount) };
   }
 
   // Board-state prompts (promote, gust, snipe, curse, heal, switchOwn, rainDance, rareCandy)
-  // Evaluate EVERY option by simulating it with the Neural Value Net (+ counter-lookahead on Hard)!
   let bestKey = opts[0].key;
   let bestVal = -1e9;
   for (const o of opts) {
@@ -411,11 +473,10 @@ function answerPrompt(s, p, pr, net, cfg) {
     if (r.state.phase === 'gameover') {
       val = r.state.winner === p ? 10.0 : r.state.winner === 1 - p ? -10.0 : 0.0;
     } else if (pr.handler === 'gust' && r.state.current === p && r.state.turn > 1) {
-      // For Boss's Orders, evaluate the best follow-up attack against this dragged-in target!
       const atkSearch = searchBestTurn(r.state, p, net, { ...cfg, beamWidth: Math.min(4, cfg.beamWidth), maxDepth: 2 });
       val = atkSearch.score;
     } else if (pr.handler === 'promote' && r.state.current !== p) {
-      val = scoreEndOfTurn(r.state, p, net, cfg.counterLookahead);
+      val = scoreEndOfTurn(r.state, p, net, cfg);
     } else {
       val = evaluateState(r.state, p, net);
     }
@@ -450,27 +511,44 @@ function chooseRaw(s, p, net, cfg, legal) {
   // 2. Setup
   if (s.phase === 'setup') {
     const basics = P.hand.filter((u) => isBasicCreature(card(s, u)));
-    const sorted = [...basics].sort((a, b) => scoreOpeningActive(card(s, b)) - scoreOpeningActive(card(s, a)));
+    const handCards = P.hand.map((u) => card(s, u));
+    if (cfg.neuralSetup && basics.length > 1) {
+      // Deduplicate by card ID and evaluate each candidate Active with heuristic + neural prior
+      const seen = new Set();
+      let bestActive = basics[0];
+      let bestScore = -1e9;
+      for (const uid of basics) {
+        const id = s.cards[uid];
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const bench = basics.filter((u) => u !== uid).slice(0, MAX_BENCH);
+        const sim = fastCloneState(s, { silent: true });
+        const r = applyAction(sim, p, { type: 'setup', active: uid, bench }, { mutate: true });
+        const nnScore = r.ok ? evaluateState(r.state, p, net) * 40 : 0;
+        const sc = scoreOpeningActive(card(s, uid), handCards) + nnScore;
+        if (sc > bestScore) { bestScore = sc; bestActive = uid; }
+      }
+      return { type: 'setup', active: bestActive, bench: basics.filter((u) => u !== bestActive).slice(0, MAX_BENCH) };
+    }
+    const sorted = [...basics].sort((a, b) => scoreOpeningActive(card(s, b), handCards) - scoreOpeningActive(card(s, a), handCards));
     if (cfg.noise >= 0.15 && sorted.length > 1 && Math.random() < 0.35) {
       [sorted[0], sorted[1]] = [sorted[1], sorted[0]];
     }
     return { type: 'setup', active: sorted[0], bench: sorted.slice(1, 1 + MAX_BENCH) };
   }
 
-  // 3. For Rookie (easy): fast 1-step neural + noisy policy (no deep combo search)
+  // 3. Rookie (easy): shallow 1-step neural + noisy policy
   if (!cfg.useComboSearch) {
     return chooseShallow(s, p, net, cfg, legal);
   }
 
-  // 4. Phase A: Check if we have an immediate WINNING LETHAL COMBO on board right now!
-  // (e.g., Attach Energy + Retreat + Boss's Orders + Attack for our last Prize!)
+  // 4. Phase A: Immediate WINNING LETHAL CHECK!
   if (P.prizes.length <= 2 || O.bench.length === 0) {
     const lethalCheck = searchBestTurn(s, p, net, cfg);
     if (lethalCheck.isLethal && lethalCheck.action) return lethalCheck.action;
   }
 
-  // 5. Phase B: Information-gathering & free value plays (deck-thinning BEFORE combo search!)
-  // 5a. Free draw Abilities (Alakazam Mind Read, Pidgeot Air Mail) when deck is safe
+  // 5. Phase B: Free draw Abilities & search/recovery Items
   for (const a of legal) {
     if (a.type === 'useAbility' && P.deck.length > 3) {
       const slot = a.target === 'active' ? P.active : P.bench[+a.target.split(':')[1]];
@@ -478,7 +556,6 @@ function chooseRaw(s, p, net, cfg, legal) {
     }
   }
 
-  // 5b. Search & recovery Items (thin deck & grab pieces before Supporters / combo search)
   const searchItems = ['evolution-incense', 'poke-ball', 'energy-search', 'energy-retrieval', 'night-stretcher'];
   for (const id of searchItems) {
     const act = legal.find((a) => a.type === 'playTrainer' && s.cards[a.uid] === id);
@@ -488,34 +565,31 @@ function chooseRaw(s, p, net, cfg, legal) {
     return act;
   }
 
-  // 5c. Play Draw Supporters (Hop, Cynthia, Professor's Research, Judge) when helpful —
-  //     UNLESS Boss's Orders / Pokémon Center Lady gives a bigger tactical payoff right now!
+  // 5c. Draw Supporters vs Tactical Supporters (Boss's Orders / Pokémon Center Lady)
   const supporters = legal.filter((a) => a.type === 'playTrainer' && card(s, a.uid).sub === 'supporter');
   if (supporters.length && P.deck.length > 0) {
     const drawSup = pickDrawSupporter(s, p, supporters, cfg);
     if (drawSup) {
-      // If we want to play Professor's Research and still have free plays (Basics, Evos, Rare Candy, Energy),
-      // execute those FIRST so we don't discard them!
+      // Play free board moves & Energy BEFORE Professor's Research so we never discard them!
       if (s.cards[drawSup.uid] === 'professors-research') {
         const prePlay = legal.find((a) =>
           a.type === 'playBasic'
           || a.type === 'evolve'
           || (a.type === 'playTrainer' && s.cards[a.uid] === 'rare-candy'));
         if (prePlay) return prePlay;
-        // Attach energy before discarding hand with Professor's Research!
         if (!s.flags.energy && P.hand.some((u) => isEnergy(card(s, u)))) {
-          const enSearch = searchBestTurn(s, p, net, { ...cfg, beamWidth: Math.min(4, cfg.beamWidth), maxDepth: 2 });
+          const enSearch = searchBestTurn(s, p, net, { ...cfg, beamWidth: Math.min(4, cfg.beamWidth), maxDepth: 2 }, { allowSupporters: false });
           if (enSearch.action?.type === 'attachEnergy') return enSearch.action;
         }
       }
 
-      // If we ALSO hold Boss's Orders, compare whether Boss's Orders takes a KO right now!
-      const hasBoss = supporters.some((a) => s.cards[a.uid] === 'boss-orders');
-      if (hasBoss && s.turn > 1 && O.bench.length) {
-        const withBoss = searchBestTurn(s, p, net, cfg);
-        const withoutBoss = searchBestTurn(s, p, net, { ...cfg, useBossCombo: false });
-        if (withBoss.score > withoutBoss.score + 0.14 && withBoss.action) {
-          return withBoss.action; // Boss's Orders combo beats drawing!
+      // Compare tactical Supporter (Boss's Orders or Pokémon Center Lady) vs saving Supporter for draw!
+      const hasTacticalSup = supporters.some((a) => s.cards[a.uid] === 'boss-orders' || s.cards[a.uid] === 'pokemon-center-lady');
+      if (hasTacticalSup && s.turn > 1) {
+        const withTac = searchBestTurn(s, p, net, cfg, { allowSupporters: true });
+        const withoutTac = searchBestTurn(s, p, net, cfg, { allowSupporters: false });
+        if (withTac.score > withoutTac.score + 0.12 && withTac.action) {
+          return withTac.action;
         }
       }
       return drawSup;
@@ -532,16 +606,44 @@ function pickDrawSupporter(s, p, supporters, cfg) {
   const P = s.players[p];
   const O = s.players[1 - p];
 
-  // Hop: pure +3 cards, zero downside
   const hop = supporters.find((a) => s.cards[a.uid] === 'hop');
-  if (hop && P.deck.length >= 4) return hop;
-
-  // Cynthia: shuffle hand & draw 6 without discarding
   const cynthia = supporters.find((a) => s.cards[a.uid] === 'cynthia');
-  if (cynthia && P.hand.length <= 5 && P.deck.length >= 6) return cynthia;
-
-  // Professor's Research: draw 7 when hand is small or lacks valuable holds
   const research = supporters.find((a) => s.cards[a.uid] === 'professors-research');
+  const judge = supporters.find((a) => s.cards[a.uid] === 'judge');
+
+  // Grandmaster Supporter priority: Professor's Research (7) & Cynthia (6) beat Hop (3)
+  // when hand is low or lacks playable Energy/Evolutions, while preserving held combo pieces!
+  if (cfg.smartDrawPriority) {
+    const inPlayNames = new Set(slotsOf(s, p).map((x) => top(s, x.slot).name));
+    const others = P.hand.filter((u) => !supporters.some((sp) => sp.uid === u));
+    const hasEnergy = !s.flags.energy && others.some((u) => isEnergy(card(s, u)));
+    const valuableHeld = others.filter((u) => {
+      const c = card(s, u);
+      return c.id === 'rare-candy' || c.id === 'boss-orders' || (c.stage === 2 && !inPlayNames.has(c.evolvesFrom));
+    }).length;
+
+    // 1. Professor's Research (+7 fresh cards!) when hand has 0 valuable holds (or tiny hand <= 2)
+    if (research && P.deck.length >= 9 && (others.length <= 2 || (valuableHeld === 0 && others.length <= 4))) {
+      return research;
+    }
+    // 2. Cynthia (shuffle & draw 6 without discarding valuable Stage 2s / Rare Candy!)
+    if (cynthia && P.deck.length >= 6 && (others.length <= 4 || !hasEnergy)) {
+      return cynthia;
+    }
+    // 3. Judge when opponent has a massive hand (>= 6) and our hand is weak/small
+    if (judge && ((O.hand.length >= 6 && others.length <= 4) || others.length <= 2)) {
+      return judge;
+    }
+    // 4. Hop (+3 cards, zero downside — best when holding strong cards we want to keep!)
+    if (hop && P.deck.length >= 4) return hop;
+    // 5. Fallback Cynthia / Research if hand is stuck
+    if (cynthia && P.deck.length >= 5 && P.hand.length <= 6) return cynthia;
+    if (research && P.deck.length >= 8 && others.length <= 3) return research;
+    return null;
+  }
+
+  if (hop && P.deck.length >= 4) return hop;
+  if (cynthia && P.hand.length <= 5 && P.deck.length >= 6) return cynthia;
   if (research && P.deck.length >= 8) {
     const others = P.hand.filter((u) => u !== research.uid);
     const valuable = others.filter((u) => {
@@ -550,9 +652,6 @@ function pickDrawSupporter(s, p, supporters, cfg) {
     }).length;
     if (others.length <= 3 || (valuable === 0 && others.length <= 5)) return research;
   }
-
-  // Judge: refresh small hand or disrupt opponent's huge hand
-  const judge = supporters.find((a) => s.cards[a.uid] === 'judge');
   if (judge && (P.hand.length <= 3 || (cfg.counterLookahead && O.hand.length >= 6 && P.hand.length <= 5))) return judge;
 
   return null;
@@ -561,7 +660,6 @@ function pickDrawSupporter(s, p, supporters, cfg) {
 /** Shallow 1-step neural policy for Rookie (Easy) difficulty — fast, fun, and beatable. */
 function chooseShallow(s, p, net, cfg, legal) {
   const P = s.players[p];
-  // Simple ordered plays with occasional Rookie mistakes
   const basic = legal.find((a) => a.type === 'playBasic');
   if (basic && P.bench.length < 3) return basic;
   const evo = legal.find((a) => a.type === 'evolve');
@@ -569,12 +667,11 @@ function chooseShallow(s, p, net, cfg, legal) {
   const search = legal.find((a) => a.type === 'playTrainer' && ['poke-ball', 'energy-search', 'hop'].includes(s.cards[a.uid]));
   if (search) return search;
 
-  // Evaluate 1-step candidates with Rookie's early-checkpoint net + noise
   let best = legal.find((a) => a.type === 'endTurn') || legal[0];
   let bestVal = -1e9;
   const seen = new Set();
   for (const a of legal) {
-    if (a.type === 'playTrainer' && ['professors-research', 'cynthia', 'judge', 'boss-orders', 'rare-candy'].includes(s.cards[a.uid]) && Math.random() < 0.5) continue;
+    if (a.type === 'playTrainer' && ['professors-research', 'cynthia', 'judge', 'boss-orders', 'rare-candy'].includes(s.cards[a.uid]) && Math.random() < 0.55) continue;
     const k = `${a.type}:${a.uid ? s.cards[a.uid] : ''}:${a.target || a.to || a.index || ''}`;
     if (seen.has(k)) continue;
     seen.add(k);

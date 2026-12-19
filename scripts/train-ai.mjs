@@ -1,23 +1,21 @@
-// Multi-core Apple Silicon / CPU parallel self-play trainer for Pokémon TCG AI.
-// Stage 1: Parallel TD(λ) self-play backpropagation across all CPU cores (learns accurate board value).
-// Stage 2: Parallel Antithetic Evolutionary League Refinement directly optimizing Champion search win-rate.
-// Stage 3: Full paired mirror-match tournament calibrating Rookie, Gym Leader, and Champion tiers.
+// AlphaZero-Style Multi-Core Self-Play + Rolling Replay Buffer + Hall-of-Fame League Trainer.
+// Trains until Champion (Hard) peaks and plateaus against both v2 baseline and current best!
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
-import { createAdam, createNet, packNet, stepAdam } from '../shared/value-net.js';
+import { NUM_FEATURES, accumGrad, cloneNet, createAdam, createNet, packNet, stepAdam } from '../shared/value-net.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WORKER_PATH = path.join(ROOT, 'scripts', 'train-worker.mjs');
 const WEIGHTS_OUT = path.join(ROOT, 'shared', 'ai-weights.js');
 const REPORT_OUT = path.join(ROOT, 'data', 'train-report.json');
+const HAS_V2 = fs.existsSync(path.join(ROOT, 'data', 'baseline-v2', 'ai.js'));
 
 const NUM_WORKERS = Math.max(1, os.availableParallelism ? os.availableParallelism() : os.cpus().length);
 const KEYS = ['wLin', 'w1', 'b1', 'w2', 'b2'];
 
-// ───────────────────────────── worker pool ─────────────────────────────
 class WorkerPool {
   constructor(n) {
     this.workers = [];
@@ -50,24 +48,54 @@ class WorkerPool {
   }
 }
 
-function cloneNet(net) {
-  return {
-    wLin: new Float32Array(net.wLin),
-    w1: new Float32Array(net.w1),
-    b1: new Float32Array(net.b1),
-    w2: new Float32Array(net.w2),
-    b2: new Float32Array(net.b2),
-  };
+/** Fixed-capacity ring replay buffer storing (features, target, weight) in flat Float32Arrays. */
+class ReplayBuffer {
+  constructor(capacity = 180000) {
+    this.capacity = capacity;
+    this.features = new Float32Array(capacity * NUM_FEATURES);
+    this.targets = new Float32Array(capacity);
+    this.weights = new Float32Array(capacity);
+    this.size = 0;
+    this.cursor = 0;
+  }
+
+  addBatch(featArr, tgtArr, wtArr, count) {
+    for (let i = 0; i < count; i++) {
+      const dst = this.cursor;
+      this.features.set(featArr.subarray(i * NUM_FEATURES, (i + 1) * NUM_FEATURES), dst * NUM_FEATURES);
+      this.targets[dst] = tgtArr[i];
+      this.weights[dst] = wtArr[i];
+      this.cursor = (dst + 1) % this.capacity;
+      if (this.size < this.capacity) this.size++;
+    }
+  }
+
+  trainEpochs(net, opt, { steps = 320, batchSize = 512, lr = 0.002, wd = 1.5e-4, rng }) {
+    let totalLoss = 0;
+    let totalSamples = 0;
+    const xView = new Float32Array(NUM_FEATURES);
+    for (let st = 0; st < steps; st++) {
+      for (let b = 0; b < batchSize; b++) {
+        const idx = Math.floor(rng() * this.size);
+        const off = idx * NUM_FEATURES;
+        for (let k = 0; k < NUM_FEATURES; k++) xView[k] = this.features[off + k];
+        totalLoss += accumGrad(net, opt, xView, this.targets[idx], this.weights[idx]);
+        totalSamples++;
+      }
+      stepAdam(net, opt, batchSize, { lr, wd });
+    }
+    return totalLoss / Math.max(1, totalSamples);
+  }
 }
 
-function perturbNet(base, noiseVec, sign, sigma) {
-  const out = cloneNet(base);
-  for (const k of KEYS) {
-    const W = out[k];
-    const N = noiseVec[k];
-    for (let i = 0; i < W.length; i++) W[i] += sign * sigma * N[i];
-  }
-  return out;
+function makeRng(seed) {
+  let s = seed | 0;
+  return () => {
+    s = (s + 0x6d2b79f5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), s | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
 function randomNoiseLike(net, rng) {
@@ -85,14 +113,14 @@ function randomNoiseLike(net, rng) {
   return out;
 }
 
-function makeRng(seed) {
-  let s = seed | 0;
-  return () => {
-    s = (s + 0x6d2b79f5) | 0;
-    let t = Math.imul(s ^ (s >>> 15), s | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+function perturbNet(base, noiseVec, sign, sigma) {
+  const out = cloneNet(base);
+  for (const k of KEYS) {
+    const W = out[k];
+    const N = noiseVec[k];
+    for (let i = 0; i < W.length; i++) W[i] += sign * sigma * N[i];
+  }
+  return out;
 }
 
 async function runEval(pool, playerA, playerB, totalPairs, seedBase) {
@@ -110,156 +138,261 @@ async function runEval(pool, playerA, playerB, totalPairs, seedBase) {
   let winsA = 0, winsB = 0, draws = 0;
   for (const r of results) { winsA += r.winsA; winsB += r.winsB; draws += r.draws; }
   const total = winsA + winsB + draws;
-  return { winsA, winsB, draws, total, winRateA: total ? winsA / total : 0.5 };
+  return { winsA, winsB, draws, total, winRateA: total ? (winsA + 0.5 * draws) / total : 0.5 };
 }
 
-// ───────────────────────────── main training pipeline ─────────────────────────────
+const CHAMP_CFG = {
+  beamWidth: 10, maxDepth: 5, counterLookahead: true, counterPlusEnergy: true,
+  noise: 0.0, useBossCombo: true, useComboSearch: true, neuralSetup: true, neuralSearchPick: true,
+};
+const CHAMP_FAST_CFG = {
+  beamWidth: 7, maxDepth: 4, counterLookahead: true, counterPlusEnergy: true,
+  noise: 0.0, useBossCombo: true, useComboSearch: true, neuralSetup: true, neuralSearchPick: true,
+};
+const MED_CFG = {
+  beamWidth: 4, maxDepth: 3, counterLookahead: false, counterPlusEnergy: false,
+  noise: 0.03, useBossCombo: true, useComboSearch: true, neuralSetup: false, neuralSearchPick: false,
+};
+const EASY_CFG = {
+  beamWidth: 1, maxDepth: 1, counterLookahead: false, counterPlusEnergy: false,
+  noise: 0.24, useBossCombo: false, useComboSearch: false, neuralSetup: false, neuralSearchPick: false,
+};
+
 async function main() {
   const tStart = performance.now();
   const pool = new WorkerPool(NUM_WORKERS);
-  console.log(`🚀 Starting Pokémon TCG AI self-play training on ${NUM_WORKERS} CPU cores...`);
+  const rng = makeRng(20261219);
+  const replay = new ReplayBuffer(180000);
+
+  console.log(`🚀 Starting AlphaZero-Style Pokémon TCG AI Training on ${NUM_WORKERS} CPU cores...`);
+  if (HAS_V2) console.log('   Head-to-head gating enabled against previous v2 Champion baseline!');
 
   const net = createNet(2026);
   const opt = createAdam(net);
-
-  // Stage 1: Parallel TD(λ) Self-Play Backpropagation
-  const TD_ITERS = 24;
-  const GAMES_PER_WORKER = 35; // 35 * 10 = 350 games/iter -> 8,400 full self-play games!
-  let totalGames = 0;
+  let bestTdNet = cloneNet(net);
   let easyNet = null;
   let mediumNet = null;
-  const tdCurve = [];
+  let totalGames = 0;
+  const stage1Curve = [];
 
-  console.log(`\n── Stage 1: Parallel TD(λ) Self-Play (${TD_ITERS} iters × ${GAMES_PER_WORKER * NUM_WORKERS} games/iter) ──`);
-  for (let iter = 1; iter <= TD_ITERS; iter++) {
+  const v2Opponent = { mode: 'v2_baseline', diff: 'hard' };
+
+  // ═══════════════════════════ STAGE 1: ALPHAZERO ITERATIVE SELF-PLAY + REPLAY BUFFER ═══════════════════════════
+  const SP_ITERS = 18;
+  console.log(`\n── Stage 1: Iterative Self-Play + 180k Replay Buffer + Mini-Batch Adam (${SP_ITERS} gens) ──`);
+
+  let bestVsV2 = 0.0;
+  for (let iter = 1; iter <= SP_ITERS; iter++) {
     const t0 = performance.now();
-    const progress = (iter - 1) / Math.max(1, TD_ITERS - 1);
-    // Curriculum: start with higher exploration & shallow search, tighten toward crisp play
-    const noise = 0.24 * (1 - progress) + 0.03;
-    const beamWidth = iter <= 8 ? 2 : iter <= 16 ? 3 : 4;
-    const maxDepth = iter <= 8 ? 2 : 3;
-    const lr = 0.0045 * (0.5 * (1 + Math.cos(Math.PI * progress))) + 0.0004;
-    const packed = packNet(net, 5);
+    const prog = (iter - 1) / Math.max(1, SP_ITERS - 1);
 
+    // Curriculum: fast wide exploration early, then real Champion search + counter-lookahead late!
+    const gamesPerWorker = iter <= 6 ? 50 : iter <= 12 ? 35 : 22;
+    const spCfg = iter <= 6
+      ? { beamWidth: 3, maxDepth: 3, counterLookahead: false, counterPlusEnergy: false, noise: 0.16 * (1 - prog) + 0.04, useBossCombo: true, useComboSearch: true, neuralSetup: false, neuralSearchPick: false }
+      : iter <= 12
+        ? { beamWidth: 5, maxDepth: 4, counterLookahead: true, counterPlusEnergy: false, noise: 0.05, useBossCombo: true, useComboSearch: true, neuralSetup: true, neuralSearchPick: false }
+        : { beamWidth: 6, maxDepth: 4, counterLookahead: true, counterPlusEnergy: true, noise: 0.03, useBossCombo: true, useComboSearch: true, neuralSetup: true, neuralSearchPick: true };
+
+    const generatorWeights = packNet(bestTdNet, 5);
     const batches = await Promise.all(
       Array.from({ length: NUM_WORKERS }, (_, w) =>
         pool.run(w, {
           cmd: 'selfplay',
-          weights: packed,
-          games: GAMES_PER_WORKER,
-          seedBase: iter * 1000 + w * 97,
-          beamWidth,
-          maxDepth,
-          noise,
-          lambda: 0.78,
+          weights: generatorWeights,
+          games: gamesPerWorker,
+          seedBase: iter * 10000 + w * 137,
+          cfg: spCfg,
+          lambda: 0.80,
+          mcBlend: 0.50,
         }))
     );
 
-    let samples = 0, loss = 0, finished = 0, turns = 0;
+    let finished = 0, turns = 0, newStates = 0;
     for (const b of batches) {
-      samples += b.samples;
-      loss += b.loss;
+      replay.addBatch(b.features, b.targets, b.sampleWeights, b.count);
       finished += b.finished;
       turns += b.totalTurns;
-      for (const k of KEYS) {
-        const G = opt.g[k];
-        const BG = b.grad[k];
-        for (let i = 0; i < G.length; i++) G[i] += BG[i];
+      newStates += b.count;
+    }
+    totalGames += finished;
+
+    // Multi-epoch mini-batch Adam on the rolling replay buffer!
+    const lr = 0.0022 * (0.5 * (1 + Math.cos(Math.PI * prog))) + 0.00025;
+    const trainMse = replay.trainEpochs(net, opt, { steps: 320, batchSize: 512, lr, wd: 1.5e-4, rng });
+
+    const dt = (performance.now() - t0) / 1000;
+    const gps = Math.round(finished / dt);
+
+    // Save Rookie & Gym Leader checkpoints early in the curve
+    if (iter === 1) easyNet = cloneNet(net);
+    if (iter === 4) mediumNet = cloneNet(net);
+
+    // Self-play gating & v2 baseline check every 2 iterations (and final iter)
+    let vsV2Pct = null;
+    let promoted = false;
+    if (iter <= 4) {
+      bestTdNet = cloneNet(net);
+      promoted = true;
+    } else if (iter % 2 === 0 || iter === SP_ITERS) {
+      const candPacked = packNet(net, 5);
+      const bestPacked = packNet(bestTdNet, 5);
+      // Gate candidate against current bestTdNet (56 paired mirror games)
+      const gate = await runEval(pool, { diff: 'hard', weights: candPacked, cfg: CHAMP_FAST_CFG }, { diff: 'hard', weights: bestPacked, cfg: CHAMP_FAST_CFG }, 28, 20000 + iter * 100);
+      totalGames += gate.total;
+      if (gate.winRateA >= 0.50) {
+        bestTdNet = cloneNet(net);
+        promoted = true;
+      }
+      if (HAS_V2) {
+        const vsV2 = await runEval(pool, { diff: 'hard', weights: packNet(bestTdNet, 5), cfg: CHAMP_FAST_CFG }, v2Opponent, 35, 30000 + iter * 100);
+        totalGames += vsV2.total;
+        vsV2Pct = +(vsV2.winRateA * 100).toFixed(1);
+        if (vsV2.winRateA > bestVsV2) bestVsV2 = vsV2.winRateA;
       }
     }
-    stepAdam(net, opt, samples, { lr, wd: 1.5e-4 });
-    totalGames += finished;
-    const mse = loss / Math.max(1, samples);
-    const dt = (performance.now() - t0) / 1000;
-    const gps = finished / dt;
 
-    tdCurve.push({ iter, totalGames, mse: +mse.toFixed(4), gamesPerSec: Math.round(gps), avgTurns: +(turns / Math.max(1, finished)).toFixed(1) });
-    if (iter === 1 || iter % 4 === 0 || iter === TD_ITERS) {
-      console.log(`  Iter ${String(iter).padStart(2)}/${TD_ITERS} | games=${totalGames} | MSE=${mse.toFixed(4)} | ${Math.round(gps)} games/s | avgTurns=${(turns / Math.max(1, finished)).toFixed(1)}`);
-    }
-
-    // Snapshot difficulty checkpoints at distinct skill stages!
-    if (iter === 2) easyNet = cloneNet(net);
-    if (iter === 10) mediumNet = cloneNet(net);
+    stage1Curve.push({ iter, totalGames, replaySize: replay.size, trainMse: +trainMse.toFixed(4), gps, avgTurns: +(turns / Math.max(1, finished)).toFixed(1), vsV2Pct, promoted });
+    console.log(
+      `  Gen ${String(iter).padStart(2)}/${SP_ITERS} | games=${totalGames} | buf=${replay.size} | MSE=${trainMse.toFixed(4)} | ${gps} g/s | avgT=${(turns / Math.max(1, finished)).toFixed(1)}`
+      + (vsV2Pct != null ? ` | vs v2-Champ: ${vsV2Pct}%${promoted ? ' ★' : ''}` : '')
+    );
   }
 
-  // Stage 2: Parallel Evolutionary League Refinement for Champion (optimizing full combo search + counter-lookahead!)
-  console.log(`\n── Stage 2: Parallel Evolutionary League Refinement (Champion Search + Counter-Lookahead) ──`);
-  let champNet = cloneNet(net);
-  let bestChampNet = cloneNet(net);
-  const tdFinalPacked = packNet(net, 5);
-  const mediumPacked = packNet(mediumNet, 5);
+  // ═══════════════════════════ STAGE 2: ADAPTIVE HALL-OF-FAME EVOLUTIONARY REFINEMENT ═══════════════════════════
+  console.log(`\n── Stage 2: Adaptive Hall-of-Fame League Refinement (runs until peak & plateau!) ──`);
+  let champNet = cloneNet(bestTdNet);
+  let bestChampNet = cloneNet(bestTdNet);
+  const hallOfFame = [
+    ...(HAS_V2 ? [v2Opponent] : []),
+    { diff: 'hard', weights: packNet(bestTdNet, 5), cfg: CHAMP_CFG },
+    { diff: 'medium', weights: packNet(mediumNet, 5), cfg: MED_CFG },
+  ];
 
-  const ES_GENS = 8;
-  const POP_PAIRS = 5; // 5 antithetic pairs = 10 candidates per gen (1 per CPU core!)
-  const SIGMA = 0.045;
-  const ES_LR = 0.025;
-  const rng = makeRng(9911);
-  const esCurve = [];
+  // Validate starting apex score against v2 baseline + Gym Leader (140 games combined!)
+  const evalApex = async (candNet, seedBase) => {
+    const pCand = { diff: 'hard', weights: packNet(candNet, 5), cfg: CHAMP_CFG };
+    const rMed = await runEval(pool, pCand, { diff: 'medium', weights: packNet(mediumNet, 5), cfg: MED_CFG }, 35, seedBase);
+    totalGames += rMed.total;
+    if (!HAS_V2) return { combined: rMed.winRateA, vsV2: null, vsMed: rMed.winRateA };
+    const rV2 = await runEval(pool, pCand, v2Opponent, 35, seedBase + 500);
+    totalGames += rV2.total;
+    return { combined: 0.65 * rV2.winRateA + 0.35 * rMed.winRateA, vsV2: rV2.winRateA, vsMed: rMed.winRateA };
+  };
 
-  const champCfg = { beamWidth: 7, maxDepth: 4, counterLookahead: true, noise: 0.0, useBossCombo: true, useComboSearch: true };
-  const oppBaseline = { diff: 'medium', weights: tdFinalPacked, cfg: { beamWidth: 4, maxDepth: 3, counterLookahead: false, noise: 0.02, useBossCombo: true, useComboSearch: true } };
+  let apexScore = await evalApex(bestChampNet, 50000);
+  console.log(`  Gen  0 | Start Champion: vs v2-Champ=${apexScore.vsV2 != null ? (apexScore.vsV2 * 100).toFixed(1) + '%' : 'n/a'} | vs Gym Leader=${(apexScore.vsMed * 100).toFixed(1)}%`);
 
-  // Measure starting Champion win-rate vs TD-final medium baseline
-  let bestLeagueScore = (await runEval(pool, { diff: 'hard', weights: packNet(bestChampNet, 5), cfg: champCfg }, oppBaseline, 20, 50000)).winRateA;
-  console.log(`  Gen  0/${ES_GENS} | Baseline Champion vs TD-Medium: ${(bestLeagueScore * 100).toFixed(1)}%`);
-  esCurve.push({ gen: 0, winRateVsBaseline: +(bestLeagueScore * 100).toFixed(1) });
+  const MAX_ES_GENS = 24;
+  const POP_PAIRS = 5; // 10 candidates in parallel across 10 cores!
+  let sigma = 0.040;
+  let esLr = 0.022;
+  let staleGens = 0;
+  const esCurve = [{ gen: 0, vsV2: apexScore.vsV2 != null ? +(apexScore.vsV2 * 100).toFixed(1) : null, vsMed: +(apexScore.vsMed * 100).toFixed(1), bestVsV2: apexScore.vsV2 != null ? +(apexScore.vsV2 * 100).toFixed(1) : null }];
 
-  for (let gen = 1; gen <= ES_GENS; gen++) {
+  for (let gen = 1; gen <= MAX_ES_GENS; gen++) {
     const t0 = performance.now();
     const noises = Array.from({ length: POP_PAIRS }, () => randomNoiseLike(champNet, rng));
+    const opp = hallOfFame[(gen - 1) % hallOfFame.length];
     const evalTasks = [];
 
     for (let k = 0; k < POP_PAIRS; k++) {
-      const plusNet = packNet(perturbNet(champNet, noises[k], +1, SIGMA), 5);
-      const minusNet = packNet(perturbNet(champNet, noises[k], -1, SIGMA), 5);
-      // Paired mirror matches against current Champion + medium baseline on identical seeds!
-      const opp = gen % 2 === 1 ? oppBaseline : { diff: 'hard', weights: packNet(bestChampNet, 5), cfg: champCfg };
-      evalTasks.push(pool.run(k * 2, { cmd: 'eval', playerA: { diff: 'hard', weights: plusNet, cfg: champCfg }, playerB: opp, pairs: 7, seedBase: 70000 + gen * 100 + k * 10 }));
-      evalTasks.push(pool.run(k * 2 + 1, { cmd: 'eval', playerA: { diff: 'hard', weights: minusNet, cfg: champCfg }, playerB: opp, pairs: 7, seedBase: 70000 + gen * 100 + k * 10 }));
+      const plusNet = packNet(perturbNet(champNet, noises[k], +1, sigma), 5);
+      const minusNet = packNet(perturbNet(champNet, noises[k], -1, sigma), 5);
+      const sd = 70000 + gen * 200 + k * 20;
+      evalTasks.push(pool.run(k * 2, { cmd: 'eval', playerA: { diff: 'hard', weights: plusNet, cfg: CHAMP_FAST_CFG }, playerB: opp, pairs: 10, seedBase: sd }));
+      evalTasks.push(pool.run(k * 2 + 1, { cmd: 'eval', playerA: { diff: 'hard', weights: minusNet, cfg: CHAMP_FAST_CFG }, playerB: opp, pairs: 10, seedBase: sd }));
     }
 
     const res = await Promise.all(evalTasks);
-    totalGames += POP_PAIRS * 2 * 14;
+    totalGames += POP_PAIRS * 2 * 20;
 
-    // Antithetic NES gradient step
+    // Antithetic NES gradient step + also track if any single mutated elite beat everyone!
     const update = {};
     for (const k of KEYS) update[k] = new Float32Array(champNet[k].length);
+    let eliteCand = null;
+    let eliteScore = -1;
+
     for (let k = 0; k < POP_PAIRS; k++) {
-      const rPlus = res[k * 2];
-      const rMinus = res[k * 2 + 1];
-      const sPlus = (rPlus.winsA + 0.5 * rPlus.draws) / (rPlus.winsA + rPlus.winsB + rPlus.draws);
-      const sMinus = (rMinus.winsA + 0.5 * rMinus.draws) / (rMinus.winsA + rMinus.winsB + rMinus.draws);
-      const diffScore = sPlus - sMinus;
+      const rP = res[k * 2];
+      const rM = res[k * 2 + 1];
+      const sP = (rP.winsA + 0.5 * rP.draws) / (rP.winsA + rP.winsB + rP.draws);
+      const sM = (rM.winsA + 0.5 * rM.draws) / (rM.winsA + rM.winsB + rM.draws);
+      if (sP > eliteScore) { eliteScore = sP; eliteCand = perturbNet(champNet, noises[k], +1, sigma); }
+      if (sM > eliteScore) { eliteScore = sM; eliteCand = perturbNet(champNet, noises[k], -1, sigma); }
+      const diffScore = sP - sM;
       for (const key of KEYS) {
         const U = update[key];
         const N = noises[k][key];
         for (let i = 0; i < U.length; i++) U[i] += diffScore * N[i];
       }
     }
-    const scale = ES_LR / (2 * POP_PAIRS * SIGMA);
+
+    const stepped = cloneNet(champNet);
+    const scale = esLr / (2 * POP_PAIRS * sigma);
     for (const key of KEYS) {
-      const W = champNet[key];
+      const W = stepped[key];
       const U = update[key];
       for (let i = 0; i < W.length; i++) W[i] += scale * U[i];
     }
 
-    // Validate updated Champion against baseline
-    const valRes = await runEval(pool, { diff: 'hard', weights: packNet(champNet, 5), cfg: champCfg }, oppBaseline, 20, 60000 + gen * 100);
-    totalGames += valRes.total;
-    if (valRes.winRateA >= bestLeagueScore) {
-      bestLeagueScore = valRes.winRateA;
-      bestChampNet = cloneNet(champNet);
+    // Validate the NES step (and if elite looked strong, validate elite too) on 140 paired games!
+    const scStep = await evalApex(stepped, 80000 + gen * 1000);
+    let picked = stepped;
+    let pickedSc = scStep;
+    if (eliteCand && eliteScore >= 0.65) {
+      const scElite = await evalApex(eliteCand, 80000 + gen * 1000);
+      if (scElite.combined > pickedSc.combined) { picked = eliteCand; pickedSc = scElite; }
     }
+
+    let improved = false;
+    if (pickedSc.combined > apexScore.combined + 0.005) {
+      // Confirm head-to-head against current bestChampNet before promoting!
+      const h2h = await runEval(pool, { diff: 'hard', weights: packNet(picked, 5), cfg: CHAMP_CFG }, { diff: 'hard', weights: packNet(bestChampNet, 5), cfg: CHAMP_CFG }, 35, 95000 + gen * 100);
+      totalGames += h2h.total;
+      if (h2h.winRateA >= 0.50) {
+        apexScore = pickedSc;
+        bestChampNet = cloneNet(picked);
+        champNet = cloneNet(picked);
+        hallOfFame.push({ diff: 'hard', weights: packNet(bestChampNet, 5), cfg: CHAMP_CFG });
+        if (hallOfFame.length > 6) hallOfFame.splice(2, 1);
+        staleGens = 0;
+        improved = true;
+      } else {
+        staleGens++;
+      }
+    } else {
+      staleGens++;
+      // Gently anneal back toward bestChampNet + tighten sigma on plateau
+      if (staleGens % 2 === 0) {
+        champNet = cloneNet(bestChampNet);
+        sigma = Math.max(0.012, sigma * 0.72);
+        esLr = Math.max(0.008, esLr * 0.80);
+      }
+    }
+
     const dt = ((performance.now() - t0) / 1000).toFixed(1);
-    console.log(`  Gen ${String(gen).padStart(2)}/${ES_GENS} | Candidate vs Baseline: ${(valRes.winRateA * 100).toFixed(1)}% | Best: ${(bestLeagueScore * 100).toFixed(1)}% (${dt}s)`);
-    esCurve.push({ gen, winRateVsBaseline: +(valRes.winRateA * 100).toFixed(1), bestWinRate: +(bestLeagueScore * 100).toFixed(1) });
+    console.log(
+      `  Gen ${String(gen).padStart(2)}/${MAX_ES_GENS} | σ=${sigma.toFixed(3)} | vs v2-Champ=${pickedSc.vsV2 != null ? (pickedSc.vsV2 * 100).toFixed(1) + '%' : 'n/a'} | vs Med=${(pickedSc.vsMed * 100).toFixed(1)}% | Best v2=${apexScore.vsV2 != null ? (apexScore.vsV2 * 100).toFixed(1) + '%' : 'n/a'} (${dt}s)${improved ? ' ★ NEW APEX' : ''}`
+    );
+    esCurve.push({
+      gen,
+      vsV2: pickedSc.vsV2 != null ? +(pickedSc.vsV2 * 100).toFixed(1) : null,
+      vsMed: +(pickedSc.vsMed * 100).toFixed(1),
+      bestVsV2: apexScore.vsV2 != null ? +(apexScore.vsV2 * 100).toFixed(1) : null,
+      improved,
+    });
+
+    if (staleGens >= 6 && sigma <= 0.015) {
+      console.log(`  🏁 Converged & plateaued after ${gen} league generations — apex Champion locked!`);
+      break;
+    }
   }
 
-  // Stage 3: Final Calibrated Round-Robin Tournament across all 3 tiers + Random bot!
-  console.log(`\n── Stage 3: Final Paired Mirror-Match Tournament (70 games per matchup across all 7 decks) ──`);
+  // ═══════════════════════════ STAGE 3: DEFINITIVE 140-GAME TOURNAMENT ═══════════════════════════
+  console.log(`\n── Stage 3: Definitive Paired Mirror-Match Tournament (all 7 decks) ──`);
   const finalWeights = {
-    version: 2,
+    version: 3,
     trainedGames: totalGames,
     trainedAt: new Date().toISOString(),
     easy: packNet(easyNet, 4),
@@ -268,17 +401,17 @@ async function main() {
   };
 
   const pRand = { mode: 'random' };
-  const pEasy = { diff: 'easy', weights: finalWeights.easy, cfg: { beamWidth: 1, maxDepth: 1, counterLookahead: false, noise: 0.22, useBossCombo: false, useComboSearch: false } };
-  const pMed  = { diff: 'medium', weights: finalWeights.medium, cfg: { beamWidth: 4, maxDepth: 3, counterLookahead: false, noise: 0.03, useBossCombo: true, useComboSearch: true } };
-  const pHard = { diff: 'hard', weights: finalWeights.hard, cfg: { beamWidth: 9, maxDepth: 5, counterLookahead: true, noise: 0.0, useBossCombo: true, useComboSearch: true } };
+  const pEasy = { diff: 'easy', weights: finalWeights.easy, cfg: EASY_CFG };
+  const pMed  = { diff: 'medium', weights: finalWeights.medium, cfg: MED_CFG };
+  const pHard = { diff: 'hard', weights: finalWeights.hard, cfg: CHAMP_CFG };
 
   const matchups = [
-    ['Champion (Hard) vs Random', pHard, pRand, 35, 91000],
-    ['Gym Leader (Medium) vs Random', pMed, pRand, 35, 92000],
-    ['Rookie (Easy) vs Random', pEasy, pRand, 35, 93000],
-    ['Champion (Hard) vs Rookie (Easy)', pHard, pEasy, 35, 94000],
-    ['Gym Leader (Medium) vs Rookie (Easy)', pMed, pEasy, 35, 95000],
-    ['Champion (Hard) vs Gym Leader (Medium)', pHard, pMed, 49, 96000],
+    ...(HAS_V2 ? [['Champion v3 (NEW) vs Champion v2 (OLD)', pHard, v2Opponent, 70, 110000]] : []),
+    ['Champion (Hard) vs Gym Leader (Medium)', pHard, pMed, 70, 111000],
+    ['Champion (Hard) vs Rookie (Easy)', pHard, pEasy, 49, 112000],
+    ['Gym Leader (Medium) vs Rookie (Easy)', pMed, pEasy, 49, 113000],
+    ['Rookie (Easy) vs Random', pEasy, pRand, 35, 114000],
+    ['Champion (Hard) vs Random', pHard, pRand, 35, 115000],
   ];
 
   const tournament = [];
@@ -286,20 +419,19 @@ async function main() {
     const r = await runEval(pool, A, B, pairs, sd);
     const pct = +(r.winRateA * 100).toFixed(1);
     tournament.push({ label, winsA: r.winsA, winsB: r.winsB, draws: r.draws, total: r.total, winRateA: pct });
-    console.log(`  ${label.padEnd(40)} ${String(r.winsA).padStart(2)}–${String(r.winsB).padEnd(2)} (${pct}%)`);
+    console.log(`  ${label.padEnd(42)} ${String(r.winsA).padStart(3)}–${String(r.winsB).padEnd(3)} (${pct}%)`);
   }
 
-  // Write trained weights module
-  const weightsJs = `// Trained Neural Value Network weights for Pokémon TCG AI difficulties.\n`
-    + `// Trained locally via ${NUM_WORKERS}-core parallel self-play TD(λ) + evolutionary league refinement (${totalGames} games).\n`
+  const weightsJs = `// Trained 48-Feature Residual Neural Value Network weights for Pokémon TCG AI difficulties.\n`
+    + `// Trained locally via ${NUM_WORKERS}-core AlphaZero-style self-play + 180k replay buffer + Hall-of-Fame league (${totalGames} games).\n`
     + `export const AI_WEIGHTS = ${JSON.stringify(finalWeights)};\n`;
   fs.writeFileSync(WEIGHTS_OUT, weightsJs);
 
   const elapsedSec = +((performance.now() - tStart) / 1000).toFixed(1);
   fs.mkdirSync(path.dirname(REPORT_OUT), { recursive: true });
-  fs.writeFileSync(REPORT_OUT, JSON.stringify({ cores: NUM_WORKERS, totalGames, elapsedSec, tdCurve, esCurve, tournament }, null, 2));
+  fs.writeFileSync(REPORT_OUT, JSON.stringify({ cores: NUM_WORKERS, totalGames, elapsedSec, stage1Curve, esCurve, tournament }, null, 2));
 
-  console.log(`\n✅ Training complete in ${elapsedSec}s (${totalGames} total self-play & league games on ${NUM_WORKERS} cores)!`);
+  console.log(`\n✅ Apex training complete in ${elapsedSec}s (${totalGames} total games on ${NUM_WORKERS} cores)!`);
   console.log(`Saved weights -> shared/ai-weights.js (${(weightsJs.length / 1024).toFixed(1)} KB)`);
   await pool.close();
 }

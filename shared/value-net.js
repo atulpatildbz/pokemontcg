@@ -1,11 +1,11 @@
-// Compact, zero-dependency Neural Value Network for Pokémon TCG.
-// Architecture: 36-feature Pokémon TCG board encoder -> Residual Linear + 32-unit tanh MLP -> win-value in [-1, 1].
+// High-signal 48-feature Residual Neural Value Network for Pokémon TCG.
+// Architecture: 48-feature Pokémon TCG encoder -> Residual Linear + 48-unit tanh MLP -> win-value in [-1, 1].
 // Strictly information-set safe: never reads opponent's hidden hand, deck, or Prize cards.
-import { CARDS, isCreature, isEnergy, isEvolution, isTrainer, stage2BasicName } from './cards.js';
+import { CARDS, isCreature, isEnergy, isEvolution, stage2BasicName } from './cards.js';
 import { canPayCost, computeModifiedDamage, energyTypes } from './engine.js';
 
-export const NUM_FEATURES = 36;
-export const HIDDEN_SIZE = 32;
+export const NUM_FEATURES = 48;
+export const HIDDEN_SIZE = 48;
 
 const card = (s, uid) => CARDS[s.cards[uid]];
 const top = (s, slot) => card(s, slot.uid);
@@ -17,22 +17,25 @@ function hasCond(slot, cond) {
   return slot.special === cond;
 }
 
-/** Expected direct damage of a slot's best currently usable attack against defenderSlot. */
-export function maxUsableDamage(s, owner, slot, defSlot) {
-  if (!slot) return { canAtk: 0, dmg: 0, guaranteed: 0 };
-  if (slot.special === 'asleep' || slot.special === 'paralyzed' || slot.noAttackTurn === s.turn) {
-    return { canAtk: 0, dmg: 0, guaranteed: 0 };
-  }
+/** Expected direct damage of a slot's best attack (now, AND with +1 matching Energy). */
+export function slotThreatProfile(s, owner, slot, defSlot, { ignoreTurnLock = false } = {}) {
+  if (!slot) return { canAtk: 0, dmg: 0, guaranteed: 0, oneAwayDmg: 0 };
+  const blocked = !ignoreTurnLock && (slot.special === 'asleep' || slot.special === 'paralyzed' || slot.noAttackTurn === s.turn);
   const a = top(s, slot);
   const d = defSlot ? top(s, defSlot) : null;
   const prov = slotEn(s, slot);
+  const provPlus = prov.concat(a.type === 'colorless' ? 'colorless' : a.type);
+
   let canAtk = 0;
   let bestDmg = 0;
   let bestGuar = 0;
+  let oneAwayDmg = 0;
 
   for (const at of a.attacks) {
-    if (!canPayCost(prov, at.cost)) continue;
-    canAtk = 1;
+    const canNow = !blocked && canPayCost(prov, at.cost);
+    const canPlus = canPayCost(provPlus, at.cost);
+    if (!canNow && !canPlus) continue;
+
     let base = at.damage || 0;
     let minD = base;
     for (const f of at.fx) {
@@ -46,17 +49,32 @@ export function maxUsableDamage(s, owner, slot, defSlot) {
       else if (f.k === 'bonusPerOwnBench') { const x = f.per * s.players[owner].bench.length; base += x; minD += x; }
       else if (f.k === 'bonusIfStatus' && defSlot && hasCond(defSlot, f.cond)) { base += f.amount; minD += f.amount; }
     }
-    if (d && defSlot.shieldTurn !== s.turn) {
-      const m = computeModifiedDamage(a, d, base, { wr: true }).damage;
-      const mg = computeModifiedDamage(a, d, minD, { wr: true }).damage;
-      if (m > bestDmg) bestDmg = m;
-      if (mg > bestGuar) bestGuar = mg;
-    } else if (!d) {
-      if (base > bestDmg) bestDmg = base;
-      if (minD > bestGuar) bestGuar = minD;
+
+    const modNow = (d && defSlot.shieldTurn !== s.turn)
+      ? computeModifiedDamage(a, d, base, { wr: true }).damage
+      : (d ? 0 : base);
+    const modGuar = (d && defSlot.shieldTurn !== s.turn)
+      ? computeModifiedDamage(a, d, minD, { wr: true }).damage
+      : (d ? 0 : minD);
+
+    if (canNow) {
+      canAtk = 1;
+      if (modNow > bestDmg) bestDmg = modNow;
+      if (modGuar > bestGuar) bestGuar = modGuar;
+    }
+    if (canPlus) {
+      // With +1 energy, also add +20 if bonusPerSelfEnergy
+      let plusBase = base;
+      if (at.fx.some((f) => f.k === 'bonusPerSelfEnergy')) plusBase += 20;
+      const modPlus = d ? computeModifiedDamage(a, d, plusBase, { wr: true }).damage : plusBase;
+      if (modPlus > oneAwayDmg) oneAwayDmg = modPlus;
     }
   }
-  return { canAtk, dmg: bestDmg, guaranteed: bestGuar };
+  return { canAtk, dmg: bestDmg, guaranteed: bestGuar, oneAwayDmg };
+}
+
+export function maxUsableDamage(s, owner, slot, defSlot) {
+  return slotThreatProfile(s, owner, slot, defSlot);
 }
 
 function statusPenalty(slot) {
@@ -67,11 +85,10 @@ function statusPenalty(slot) {
   else if (slot.special === 'confused') v += 0.55;
   if (slot.poisoned) v += 0.3;
   if (slot.burned) v += 0.45;
-  if (slot.noAttackTurn === slot.evolvedTurn) v += 0; // noop
   return Math.min(1.5, v);
 }
 
-/** Extract 36 normalized features from player p's legal viewpoint (zero hidden-info peeking). */
+/** Extract 48 normalized features from player p's legal viewpoint (zero hidden-info peeking). */
 export function extractFeatures(s, p, out = new Float32Array(NUM_FEATURES)) {
   const P = s.players[p];
   const O = s.players[1 - p];
@@ -82,8 +99,9 @@ export function extractFeatures(s, p, out = new Float32Array(NUM_FEATURES)) {
 
   const myPrizes = P.prizes.length;
   const oppPrizes = O.prizes.length;
+  const prizeDiff = (oppPrizes - myPrizes) / 6;
 
-  out[0] = (oppPrizes - myPrizes) / 6;
+  out[0] = prizeDiff;
   out[1] = (6 - myPrizes) / 6;
   out[2] = (6 - oppPrizes) / 6;
   out[3] = myPrizes === 1 ? 1 : 0;
@@ -105,8 +123,8 @@ export function extractFeatures(s, p, out = new Float32Array(NUM_FEATURES)) {
   out[13] = Math.min(5, myActEn) / 4;
   out[14] = Math.min(5, oppActEn) / 4;
 
-  const myAtk = maxUsableDamage(s, p, myAct, oppAct);
-  const oppAtk = maxUsableDamage(s, 1 - p, oppAct, myAct);
+  const myAtk = slotThreatProfile(s, p, myAct, oppAct);
+  const oppAtk = slotThreatProfile(s, 1 - p, oppAct, myAct);
   out[15] = myAtk.canAtk;
   out[16] = oppAtk.canAtk;
   out[17] = Math.min(200, myAtk.dmg) / 160;
@@ -116,25 +134,27 @@ export function extractFeatures(s, p, out = new Float32Array(NUM_FEATURES)) {
   out[21] = myActCard && oppActCard && myActCard.weakness === oppActCard.type ? 1 : 0;
   out[22] = myActCard && oppActCard && oppActCard.weakness === myActCard.type ? 1 : 0;
 
-  let myBenchHp = 0, myBenchEn = 0, myBenchBest = 0, myBenchStage = 0;
+  let myBenchHp = 0, myBenchEn = 0, myBenchBest = 0, myBenchStage = 0, myBenchOneAway = 0;
   for (let i = 0; i < P.bench.length; i++) {
     const sl = P.bench[i];
     const c = top(s, sl);
     myBenchHp += Math.max(0, c.hp - sl.damage);
     myBenchEn += slotEn(s, sl).length;
     myBenchStage += c.stage + (c.ability ? 0.5 : 0);
-    const ba = maxUsableDamage(s, p, sl, oppAct);
+    const ba = slotThreatProfile(s, p, sl, oppAct, { ignoreTurnLock: true });
     if (ba.dmg > myBenchBest) myBenchBest = ba.dmg;
+    if (ba.oneAwayDmg > myBenchOneAway) myBenchOneAway = ba.oneAwayDmg;
   }
-  let oppBenchHp = 0, oppBenchEn = 0, oppBenchBest = 0, oppBenchStage = 0;
+  let oppBenchHp = 0, oppBenchEn = 0, oppBenchBest = 0, oppBenchStage = 0, oppBenchOneAway = 0;
   for (let i = 0; i < O.bench.length; i++) {
     const sl = O.bench[i];
     const c = top(s, sl);
     oppBenchHp += Math.max(0, c.hp - sl.damage);
     oppBenchEn += slotEn(s, sl).length;
     oppBenchStage += c.stage + (c.ability ? 0.5 : 0);
-    const ba = maxUsableDamage(s, 1 - p, sl, myAct);
+    const ba = slotThreatProfile(s, 1 - p, sl, myAct, { ignoreTurnLock: true });
     if (ba.dmg > oppBenchBest) oppBenchBest = ba.dmg;
+    if (ba.oneAwayDmg > oppBenchOneAway) oppBenchOneAway = ba.oneAwayDmg;
   }
   out[23] = Math.min(500, myBenchHp) / 400;
   out[24] = Math.min(500, oppBenchHp) / 400;
@@ -149,7 +169,6 @@ export function extractFeatures(s, p, out = new Float32Array(NUM_FEATURES)) {
   out[32] = statusPenalty(oppAct);
   out[33] = Math.max(-1, Math.min(1, (P.hand.length - O.hand.length) / 7));
 
-  // My hand resource quality (strictly my own hand!)
   let res = 0;
   const inPlay = new Set();
   if (myActCard) inPlay.add(myActCard.name);
@@ -171,6 +190,20 @@ export function extractFeatures(s, p, out = new Float32Array(NUM_FEATURES)) {
   const oppDeckDanger = O.deck.length <= 4 ? (5 - O.deck.length) / 5 : 0;
   out[35] = oppDeckDanger - myDeckDanger;
 
+  // ── 12 new Grandmaster tactical features ──
+  out[36] = Math.min(200, myAtk.oneAwayDmg) / 160;
+  out[37] = Math.min(200, oppAtk.oneAwayDmg) / 160;
+  out[38] = myAct && oppAtk.oneAwayDmg >= myActRem && myActRem > 0 ? 1 : 0;
+  out[39] = oppActRem > 0 && myAtk.dmg > 0 ? 1 / Math.ceil(oppActRem / myAtk.dmg) : 0;
+  out[40] = myActRem > 0 && oppAtk.dmg > 0 ? 1 / Math.ceil(myActRem / oppAtk.dmg) : 0;
+  out[41] = myActCard ? myActCard.retreat / 3 : 0;
+  out[42] = oppActCard ? oppActCard.retreat / 3 : 0;
+  out[43] = myAct ? ((myAct.shieldTurn >= s.turn ? 1 : 0) - (myAct.noAttackTurn === s.turn || myAct.noAttackTurn === s.turn + 2 ? 1 : 0)) : 0;
+  out[44] = oppAct ? ((oppAct.shieldTurn >= s.turn ? 1 : 0) - (oppAct.noAttackTurn === s.turn || oppAct.noAttackTurn === s.turn + 2 ? 1 : 0)) : 0;
+  out[45] = Math.min(180, myBenchOneAway) / 150;
+  out[46] = Math.min(180, oppBenchOneAway) / 150;
+  out[47] = (s.current === p ? 0.3 : -0.3) + prizeDiff * ((6 - Math.min(myPrizes, oppPrizes)) / 6);
+
   return out;
 }
 
@@ -191,12 +224,11 @@ export function createNet(seed = 42) {
   const w2 = new Float32Array(HIDDEN_SIZE);
   const b2 = new Float32Array(1);
 
-  // Small Xavier init for hidden layers, gentle domain prior on prizeDiff for fast cold start
-  const s1 = Math.sqrt(1 / NUM_FEATURES) * 0.4;
+  const s1 = Math.sqrt(1 / NUM_FEATURES) * 0.38;
   for (let i = 0; i < w1.length; i++) w1[i] = randn() * s1;
-  const s2 = Math.sqrt(1 / HIDDEN_SIZE) * 0.4;
+  const s2 = Math.sqrt(1 / HIDDEN_SIZE) * 0.38;
   for (let i = 0; i < w2.length; i++) w2[i] = randn() * s2;
-  wLin[0] = 0.8; // prizeDiff prior
+  wLin[0] = 0.85; // prizeDiff prior
 
   return { wLin, w1, b1, w2, b2 };
 }
@@ -215,6 +247,16 @@ export function packNet(net, decimals = 4) {
   const m = 10 ** decimals;
   const r = (arr) => Array.from(arr, (x) => Math.round(x * m) / m);
   return { wLin: r(net.wLin), w1: r(net.w1), b1: r(net.b1), w2: r(net.w2), b2: r(net.b2) };
+}
+
+export function cloneNet(net) {
+  return {
+    wLin: new Float32Array(net.wLin),
+    w1: new Float32Array(net.w1),
+    b1: new Float32Array(net.b1),
+    w2: new Float32Array(net.w2),
+    b2: new Float32Array(net.b2),
+  };
 }
 
 /** Fast inference: returns win value in [-1, 1] for player p. */
@@ -287,7 +329,7 @@ export function accumGrad(net, opt, x, target, weight = 1.0) {
 }
 
 /** Apply Adam step with L2 weight decay and zero out gradients. */
-export function stepAdam(net, opt, batchSize, { lr = 0.003, wd = 1e-4 } = {}) {
+export function stepAdam(net, opt, batchSize, { lr = 0.002, wd = 1.5e-4 } = {}) {
   opt.t++;
   const b1 = 0.9, b2 = 0.999, eps = 1e-8;
   const invN = 1 / Math.max(1, batchSize);
