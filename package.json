@@ -1,0 +1,24 @@
+{
+  "name": "pokemon-tcg-private",
+  "version": "2.0.0",
+  "description": "Private 2-player & AI Pokémon Trading Card Game arena",
+  "main": "server/index.js",
+  "directories": {
+    "test": "test"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "train": "node scripts/train-ai.mjs",
+    "build:pages": "node scripts/build-pages.mjs",
+    "test": "node --test test/*.test.js"
+  },
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "ws": "^8.22.2"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

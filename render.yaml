@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: pokemon-tcg-private
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: GAME_PASSWORD
+        sync: false
