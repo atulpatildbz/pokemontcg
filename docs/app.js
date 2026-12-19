@@ -5,6 +5,7 @@ import {
 import { cardArt, typeIcon, CARD_BACK } from './shared/art.js';
 import { canPayCost, computeModifiedDamage, energyTypes, energyValue, CONDITION_NAMES, MAX_BENCH } from './shared/engine.js';
 import { AI_DIFFICULTIES } from './shared/ai.js';
+import { getHandCardTip, getTutorAdvice } from './shared/tutor.js';
 import { createTransport } from './transport.js';
 
 // ───────────────────────────── state ─────────────────────────────
@@ -45,6 +46,7 @@ const S = {
   passwordRequired: false,
   lanUrl: null,
   muted: store.get('ptcg-muted', false),
+  tutor: store.get('ptcg-tutor', false),
   room: null, view: null,
   ui: { setup: { active: null, bench: [] }, target: null, overlay: null, chatUnread: 0, builder: null, rematchPicking: false },
   chat: [],
@@ -413,6 +415,20 @@ function abilityBlock(slot) {
   return null;
 }
 
+// ───────────────────────────── tutor cache ─────────────────────────────
+let tutorCache = { view: null, advice: null };
+function currentTutor() {
+  if (!S.tutor || !S.view) return null;
+  if (tutorCache.view === S.view) return tutorCache.advice;
+  try {
+    tutorCache = { view: S.view, advice: getTutorAdvice(S.view) };
+  } catch (e) {
+    console.error('Tutor analysis error:', e);
+    tutorCache = { view: S.view, advice: null };
+  }
+  return tutorCache.advice;
+}
+
 // ───────────────────────────── screens ─────────────────────────────
 function render() {
   const activeEl = document.activeElement;
@@ -513,6 +529,13 @@ function renderHome() {
       <label class="field-label" for="name">Trainer Name</label>
       <input id="name" class="text-input" maxlength="20" placeholder="e.g. Atul" value="${esc(S.name)}" data-input="name" autocomplete="nickname">
       ${S.passwordRequired ? `<label class="field-label" for="pw" style="margin-top:12px">Server Password</label><input id="pw" type="password" class="text-input" value="${esc(S.password)}" data-input="password">` : ''}
+      <div class="tutor-toggle-row">
+        <div class="grow">
+          <b>🎓 Tutor Mode (Beginner Coach)</b>
+          <small>Explains every option &amp; shows Champion AI's recommended move + reasoning. Off by default.</small>
+        </div>
+        <button class="switch-pill ${S.tutor ? 'on' : ''}" data-act="toggle-tutor">${S.tutor ? 'ON' : 'OFF'}</button>
+      </div>
     </div>
     <div class="panel">
       <div class="row" style="margin-bottom:10px"><h2 class="grow" style="margin:0">Choose your deck</h2><button class="btn small" data-act="open-builder">🛠 Deck Builder</button></div>
@@ -564,7 +587,9 @@ function slotHtml(slot, owner, ref) {
   if (slot.shielded) conds.push('<span class="cond shield">SHIELD</span>');
   const t = S.ui.target;
   const targetable = t && t.owner === owner && t.refs.includes(ref);
-  const cls = ['slot', 'tappable', targetable ? 'targetable' : '', S.hits.has(slot.uid) ? 'hit' : '', ref === 'active' && slot.special ? `cond-${slot.special}` : ''].join(' ');
+  const advice = currentTutor();
+  const tutorSlot = owner === S.view.you && advice?.best && !advice.best.highlightUid && advice.best.highlightRef === ref;
+  const cls = ['slot', 'tappable', targetable ? 'targetable' : '', tutorSlot ? 'tutor-pick' : '', S.hits.has(slot.uid) ? 'hit' : '', ref === 'active' && slot.special ? `cond-${slot.special}` : ''].join(' ');
   const energyIcons = slot.energy.flatMap((e) => (CARDS[e.id]?.provides || [CARDS[e.id].type]).map((tp) => typeIcon(tp))).join('');
   return `<div class="${cls}" data-act="slot" data-owner="${owner}" data-ref="${ref}">
     ${cardMini(slot.id, { hp: left })}
@@ -617,6 +642,7 @@ function renderGame() {
   let pill = '';
   let hint = '';
   let mainBtn = '';
+  const advice = currentTutor();
   if (v.phase === 'setup') {
     pill = '<span class="turn-pill">Setup</span>';
     if (P.setupDone) hint = O.setupDone ? '' : `Waiting for ${esc(O.name)} to set up…`;
@@ -634,7 +660,7 @@ function renderGame() {
     else if (mine) {
       const f = v.flags;
       hint = `Energy ${f.energy ? '✓' : '○'} · Supporter ${f.supporter ? '✓' : '○'} · Retreat ${f.retreated ? '✓' : '○'} — tap cards to play, tap your Active to attack.`;
-      mainBtn = '<button class="btn blue" data-act="end-turn">End turn</button>';
+      mainBtn = `<button class="btn blue ${advice?.best?.isEndTurn ? 'tutor-pick' : ''}" data-act="end-turn">End turn</button>`;
     } else hint = vsAi ? `${esc(O.name)} is thinking…` : `${esc(O.name)} is playing…`;
   } else {
     pill = '<span class="turn-pill">Game over</span>';
@@ -645,10 +671,24 @@ function renderGame() {
     let cls = '';
     if (v.phase === 'setup') cls = isBasicCreature(CARDS[h.id]) && !P.setupDone ? 'playable' : 'dim';
     else if (canAct()) cls = handCardBlock(h.id) ? '' : 'playable';
+    if (advice?.best?.highlightUid === h.uid) cls += ' tutor-pick';
     const placed = S.ui.setup.active === h.uid || S.ui.setup.bench.includes(h.uid);
     if (placed) return '';
     return `<button class="hcard ${cls}" data-act="hand" data-uid="${h.uid}">${cardMini(h.id)}</button>`;
   }).join('');
+
+  let tutorBarHtml = '';
+  if (S.tutor && advice) {
+    const head = advice.best ? `🎓 Best: ${advice.best.headline}` : `🎓 ${advice.phaseLabel}`;
+    const why = advice.best ? advice.best.reason : advice.phaseExplain;
+    const doBtn = advice.best
+      ? `<button class="btn small primary" data-act="tutor-do">${advice.best.isSetup ? '✨ Place' : '✨ Do it'}</button>`
+      : '';
+    const optBtn = advice.options.length
+      ? `<button class="btn small" data-act="open-tutor">📖 Options (${advice.options.length})</button>`
+      : '';
+    tutorBarHtml = `<div class="tutor-bar"><div class="tb-text"><div class="tb-head">${esc(head)}</div><div class="tb-why">${esc(why)}</div></div><div class="tb-btns">${optBtn}${doBtn}</div></div>`;
+  }
 
   const t = S.ui.target;
   const targetBanner = t ? `<div class="target-banner">🎯 ${esc(t.label)} <button class="btn small" data-act="cancel-target">Cancel</button></div>` : '';
@@ -658,6 +698,7 @@ function renderGame() {
     <div class="topbar">
       <div class="title">${esc(O.name)}${vsAi && diffLabel ? `<span class="ai-pill">${esc(diffLabel)}</span>` : ''} <small>✋${O.handCount}</small></div>
       ${pill}
+      <button class="icon-btn ${S.tutor ? 'tutor-on' : ''}" data-act="toggle-tutor" title="${S.tutor ? 'Tutor Mode: ON' : 'Tutor Mode: OFF'}">🎓</button>
       <button class="icon-btn" data-act="toggle-mute" title="${S.muted ? 'Unmute sounds' : 'Mute sounds'}">${S.muted ? '🔇' : '🔊'}</button>
       <button class="icon-btn" data-act="chat" title="Chat">💬${S.ui.chatUnread ? `<span class="badge">${S.ui.chatUnread}</span>` : ''}</button>
       <button class="icon-btn log-btn" data-act="log" title="Battle log">📜</button>
@@ -669,7 +710,7 @@ function renderGame() {
       ${sideHtml(P, v.you, true)}
       ${targetBanner}
     </div>
-    <div class="actionwrap"><div class="actionbar"><div class="hint">${hint}</div>${mainBtn}</div></div>
+    <div class="actionwrap">${tutorBarHtml}<div class="actionbar"><div class="hint">${hint}</div>${mainBtn}</div></div>
     <div class="handbar"><div class="hand">${hand || '<div class="hand-empty">No cards in hand</div>'}</div></div>
     <div class="side-log"><div class="log">${logHtml}</div></div>
   </div>`;
@@ -715,6 +756,7 @@ function renderOverlay() {
     case 'log': html = `<div class="sheet-head"><h3>Battle log</h3><button class="btn small" data-act="close">Close</button></div><div class="log">${renderLogList()}</div>`; break;
     case 'chat': html = overlayChat(); break;
     case 'menu': html = overlayMenu(); center = true; break;
+    case 'tutor': html = overlayTutor(); break;
     case 'rules': html = overlayRules(); break;
     case 'gameover': html = overlayGameOver(); center = true; break;
     case 'card': html = `<div class="sheet-head"><h3>${esc(CARDS[ov.id].name)}</h3><button class="btn small" data-act="close">Close</button></div><div style="max-width:300px;margin:0 auto">${cardFull(ov.id)}</div>`; break;
@@ -749,8 +791,11 @@ function overlayHand(ov) {
     const label = isBasicCreature(c) ? 'Play to Bench' : isCreature(c) ? `Evolve ${c.evolvesFrom}…` : isEnergy(c) ? 'Attach to a Pokémon…' : `Play ${c.name}`;
     acts.push(`<button class="btn primary" data-act="play-hand" data-uid="${h.uid}" ${why ? 'disabled' : ''}><span>${esc(label)}${why && why !== 'wait' ? `<span class="why">${esc(why)}</span>` : ''}</span></button>`);
   }
+  const advice = currentTutor();
+  const tip = advice ? getHandCardTip(v, h.uid, advice) : null;
+  const tipHtml = tip ? `<div class="tutor-tip ${tip.isBest ? 'best' : ''}">🎓 ${esc(tip.text)}</div>` : '';
   return `<div class="sheet-head"><h3>${esc(c.name)}</h3><button class="btn small" data-act="close">Close</button></div>
-    <div class="detail">${cardFull(h.id)}<div class="acts">${acts.join('') || '<p class="info-line">You can play this card during your turn.</p>'}</div></div>`;
+    <div class="detail">${cardFull(h.id)}<div class="acts">${tipHtml}${acts.join('') || '<p class="info-line">You can play this card during your turn.</p>'}</div></div>`;
 }
 
 function overlaySlot(ov) {
@@ -797,25 +842,63 @@ function overlaySlot(ov) {
       ${conds.map((x) => `<span class="pill">${esc(x)}</span>`).join('')}
       ${slot.stack?.length ? `<span class="pill">Evolved from ${slot.stack.map((id) => esc(CARDS[id].name)).join(' → ')}</span>` : ''}
     </div>`;
+  const advice = currentTutor();
+  let slotTipHtml = '';
+  if (mine && advice?.best && advice.best.highlightRef === ov.ref && !advice.best.highlightUid) {
+    slotTipHtml = `<div class="tutor-tip best">🎓 ★ Champion AI recommends: <b>${esc(advice.best.headline)}</b> — ${esc(advice.best.reason)}</div>`;
+  }
   return `<div class="sheet-head"><h3>${mine ? '' : `${esc(P.name)}'s `}${esc(c.name)}</h3><button class="btn small" data-act="close">Close</button></div>
-    <div class="detail">${cardFull(slot.id)}<div class="acts">${info}${acts.join('')}</div></div>`;
+    <div class="detail">${cardFull(slot.id)}<div class="acts">${slotTipHtml}${info}${acts.join('')}</div></div>`;
 }
 
 function overlayPrompt(ov) {
   const p = S.view.prompts.find((x) => x.id === ov.id && x.mine);
   if (!p) return '';
+  const advice = currentTutor();
+  const bestKeys = advice?.best?.highlightPromptKeys || [];
+  const tipHtml = advice?.best
+    ? `<div class="tutor-tip best">🎓 ★ Champion AI suggests: <b>${esc(advice.best.headline)}</b> — ${esc(advice.best.reason)}</div>`
+    : '';
   const opts = p.options.map((o) => {
     const sel = ov.sel.includes(o.key);
-    if (p.kind === 'cards') return `<button class="choice ${sel ? 'sel' : ''}" data-act="pick" data-key="${esc(o.key)}">${cardMini(o.id)}</button>`;
+    const bestCls = bestKeys.includes(o.key) ? 'tutor-pick' : '';
+    if (p.kind === 'cards') return `<button class="choice ${sel ? 'sel' : ''} ${bestCls}" data-act="pick" data-key="${esc(o.key)}">${cardMini(o.id)}</button>`;
     const c = CARDS[o.slot.id];
     const who = o.owner === S.view.you ? 'Your' : 'Their';
-    return `<button class="choice ${sel ? 'sel' : ''}" data-act="pick" data-key="${esc(o.key)}">${cardMini(o.slot.id, { hp: Math.max(0, c.hp - o.slot.damage) })}<div class="choice-meta">${who} ${o.ref === 'active' ? 'Active' : 'Bench'}${o.slot.damage ? ` · ${o.slot.damage} dmg` : ''}</div></button>`;
+    return `<button class="choice ${sel ? 'sel' : ''} ${bestCls}" data-act="pick" data-key="${esc(o.key)}">${cardMini(o.slot.id, { hp: Math.max(0, c.hp - o.slot.damage) })}<div class="choice-meta">${who} ${o.ref === 'active' ? 'Active' : 'Bench'}${o.slot.damage ? ` · ${o.slot.damage} dmg` : ''}</div></button>`;
   }).join('');
   const ok = ov.sel.length >= p.min && ov.sel.length <= p.max;
   return `<div class="sheet-head"><h3>${esc(p.title)}</h3></div>
+    ${tipHtml}
     <div class="choice-grid">${opts}</div>
     <div class="row">${p.min === 0 ? '<button class="btn" data-act="prompt-none">Take nothing</button>' : ''}<button class="btn small ghost" data-act="prompt-peek">👀 Look at board</button><span class="grow"></span>
     <button class="btn primary" data-act="prompt-ok" ${ok ? '' : 'disabled'}>Confirm${p.max > 1 ? ` (${ov.sel.length}/${p.max})` : ''}</button></div>`;
+}
+
+function overlayTutor() {
+  const advice = currentTutor();
+  if (!advice) return '<div class="sheet-head"><h3>🎓 Tutor Coach</h3><button class="btn small" data-act="close">Close</button></div><p class="info-line">Turn on Tutor Mode to see Champion AI coaching.</p>';
+  const bestBox = advice.best
+    ? `<div class="tutor-tip best">
+        <div style="font-size:.72rem;text-transform:uppercase;letter-spacing:.05em;margin-bottom:3px">★ Champion AI Recommended Move</div>
+        <div style="font-family:var(--head);font-size:1.05rem;color:#fff">${esc(advice.best.headline)}</div>
+        <div style="margin-top:4px">${esc(advice.best.reason)}</div>
+        <div style="margin-top:8px"><button class="btn small primary" data-act="tutor-do">${advice.best.isSetup ? '✨ Place Suggested Setup' : '✨ Play Recommended Move'}</button></div>
+      </div>`
+    : '';
+  const optsHtml = advice.options.map((o, i) => `
+    <div class="tutor-opt ${o.isBest ? 'best' : ''}">
+      <div class="to-info">
+        <div class="to-cat">${o.isBest ? '★ BEST · ' : ''}${esc(o.category)}</div>
+        <div class="to-title">${esc(o.title)}</div>
+        <div class="to-desc">${esc(o.effect)}</div>
+      </div>
+      ${o.action ? `<button class="btn small ${o.isBest ? 'primary' : ''}" data-act="tutor-opt" data-idx="${i}">Play</button>` : ''}
+    </div>`).join('');
+  return `<div class="sheet-head"><h3>🎓 ${esc(advice.phaseLabel)}</h3><button class="btn small" data-act="close">Close</button></div>
+    <div class="tutor-tip">${esc(advice.phaseExplain)}</div>
+    ${bestBox}
+    ${optsHtml ? `<h4 style="margin:10px 0 8px;font-family:var(--head);color:var(--muted);font-size:.88rem;text-transform:uppercase;letter-spacing:.05em">All Legal Options Right Now (${advice.options.length})</h4>${optsHtml}` : ''}`;
 }
 
 function overlayDiscard(ov) {
@@ -839,6 +922,7 @@ function overlayMenu() {
   const vsAi = !!S.room?.vsAi;
   return `<div class="sheet-head"><h3>Menu</h3><button class="btn small" data-act="close">Close</button></div>
     <div class="acts">
+      <button class="btn ${S.tutor ? 'primary' : ''}" data-act="toggle-tutor">🎓 Tutor Mode: ${S.tutor ? 'ON' : 'OFF'}</button>
       <button class="btn" data-act="rules">📖 How to play</button>
       ${!vsAi ? `<button class="btn" data-act="copy" data-link="${esc(roomShareUrl(S.room?.code || ''))}">📋 Copy room link (${esc(S.room?.code)})</button>` : ''}
       ${inGame ? '<button class="btn danger" data-act="concede">🏳 Concede battle</button>' : ''}
@@ -1033,6 +1117,34 @@ const HANDLERS = {
   mode: (el) => { S.mode = el.dataset.mode; store.set('ptcg-mode', S.mode); render(); },
   'pick-diff': (el) => { S.aiDifficulty = el.dataset.diff; store.set('ptcg-ai-diff', S.aiDifficulty); render(); },
   'toggle-mute': () => { S.muted = !S.muted; store.set('ptcg-muted', S.muted); render(); },
+  'toggle-tutor': () => {
+    S.tutor = !S.tutor;
+    store.set('ptcg-tutor', S.tutor);
+    tutorCache = { view: null, advice: null };
+    toast(S.tutor ? '🎓 Tutor Mode ON — Champion AI coaching enabled!' : 'Tutor Mode OFF');
+    render();
+  },
+  'open-tutor': () => openOverlay({ type: 'tutor' }),
+  'tutor-do': () => {
+    const advice = currentTutor();
+    const a = advice?.best?.action;
+    if (!a) return;
+    closeOverlay();
+    if (a.type === 'setup') {
+      S.ui.setup = { active: a.active, bench: [...(a.bench || [])] };
+      toast('Suggested setup placed! Review the board and tap Ready.');
+      render();
+      return;
+    }
+    act(a);
+  },
+  'tutor-opt': (el) => {
+    const advice = currentTutor();
+    const opt = advice?.options?.[+el.dataset.idx];
+    if (!opt?.action) return;
+    closeOverlay();
+    act(opt.action);
+  },
   'pick-deck': (el) => {
     S.deckChoice = el.dataset.preset ? { preset: el.dataset.preset } : { custom: el.dataset.custom };
     store.set('ptcg-deck', S.deckChoice);

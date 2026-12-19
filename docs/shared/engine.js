@@ -1107,7 +1107,7 @@ export function viewFor(s, p) {
     })),
     prompts: s.prompts.map((pr) => (pr.player === p
       ? {
-        id: pr.id, mine: true, title: pr.title, kind: pr.kind, min: pr.min, max: pr.max, handler: pr.handler,
+        id: pr.id, mine: true, title: pr.title, kind: pr.kind, min: pr.min, max: pr.max, handler: pr.handler, ctx: pr.ctx || {},
         options: pr.options.map((o) => {
           if (pr.kind === 'cards') return { key: o.key, id: s.cards[o.key] };
           const { owner, ref } = fromSlotKey(o.key);
