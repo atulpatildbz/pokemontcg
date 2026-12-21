@@ -1,10 +1,10 @@
 // Champion-powered Tutor Mode for Pokémon TCG Private Arena.
 // Reconstructs a strictly legal information-set state from the player's view,
-// asks Champion v4 AI for the best move, and generates plain-English explanations
+// asks Champion v5 AI for the best move, and generates plain-English explanations
 // of every legal option and why the recommended move is best.
 import { CARDS, STAGE_NAMES, isBasicCreature, isCreature, isEnergy, isEvolution, isTrainer, stage2BasicName } from './cards.js';
 import { CONDITION_NAMES, MAX_BENCH, applyAction, canPayCost, computeModifiedDamage, energyTypes, legalActions } from './engine.js';
-import { chooseAiAction } from './ai.js';
+import { chooseAiAction, planBestTurn } from './ai.js';
 import { slotThreatProfile } from './value-net.js';
 
 const slotLabel = (s, owner, ref) => {
@@ -417,7 +417,40 @@ function describePromptChoice(s, p, pr, keys) {
   }
 }
 
-/** Main Tutor entry point: analyzes the player's live view with Champion v4 AI. */
+/** Render a short human-readable summary of a planned follow-up action. */
+function shortStepName(s, p, a) {
+  if (!a) return '';
+  if (a.type === 'attachEnergy') return `Attach ${CARDS[s.cards[a.uid]].name} → ${slotLabel(s, p, a.target)}`;
+  if (a.type === 'evolve') return `Evolve → ${CARDS[s.cards[a.uid]].name}`;
+  if (a.type === 'playBasic') return `Bench ${CARDS[s.cards[a.uid]].name}`;
+  if (a.type === 'playTrainer') return `Play ${CARDS[s.cards[a.uid]].name}`;
+  if (a.type === 'useAbility') return `Use ${CARDS[s.cards[slotObj(s, p, a.target).uid]].ability?.name || 'Ability'}`;
+  if (a.type === 'retreat') return `Retreat → ${CARDS[s.cards[s.players[p].bench[a.to].uid]].name}`;
+  if (a.type === 'attack') return `${CARDS[s.cards[s.players[p].active.uid]].attacks[a.index].name}`;
+  if (a.type === 'endTurn') return 'End Turn';
+  return a.type;
+}
+
+/** Build a step-by-step combo summary by simulating the planned sequence on a scratch copy. */
+function describeComboPlan(sim, p, plan) {
+  if (!plan || plan.length <= 1) return null;
+  let cur = sim;
+  const labels = [];
+  for (let i = 0; i < plan.length; i++) {
+    const step = plan[i];
+    if (step.type === 'endTurn' && i === plan.length - 1) break;
+    labels.push(shortStepName(cur, p, step));
+    const r = applyAction(cur, p, step);
+    if (!r.ok || r.state.prompts.length || r.state.phase === 'gameover') {
+      if (r.ok && r.state.phase === 'gameover' && r.state.winner === p) labels.push('🏆 WIN!');
+      break;
+    }
+    cur = r.state;
+  }
+  return labels.length > 1 ? labels.join(' → ') : null;
+}
+
+/** Main Tutor entry point: analyzes the player's live view with Champion AI. */
 export function getTutorAdvice(view) {
   if (!view || view.phase === 'gameover') return null;
 
@@ -512,8 +545,15 @@ export function getTutorAdvice(view) {
 
   // ── 4. Your Main Turn! ──
   const sim = viewToSimState(view);
-  const bestAct = chooseAiAction(sim, p, 'hard');
+  const planned = planBestTurn(sim, p, 'hard');
+  const bestAct = planned.action;
   const bestDesc = bestAct ? describeAction(sim, p, bestAct) : null;
+  if (bestDesc && planned.plan?.length > 1) {
+    const comboText = describeComboPlan(sim, p, planned.plan);
+    if (comboText) {
+      bestDesc.reason = `${planned.isLethal ? '🏆 Winning combo! ' : 'Combo plan: '}${comboText}.`;
+    }
+  }
 
   const legal = legalActions(sim, p);
   const seenSig = new Set();

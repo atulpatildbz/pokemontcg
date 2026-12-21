@@ -4,7 +4,7 @@ import { CARDS, PRESET_DECKS, expandDeck } from '../shared/cards.js';
 import { applyAction, createGame } from '../shared/engine.js';
 import { chooseAiAction } from '../shared/ai.js';
 import { AI_WEIGHTS } from '../shared/ai-weights.js';
-import { HIDDEN_SIZE, NUM_FEATURES, evaluateState, unpackNet } from '../shared/value-net.js';
+import { HIDDEN_SIZE, NUM_FEATURES, NUM_TAC_WEIGHTS, evaluateState, evaluateWinValue, unpackNet } from '../shared/value-net.js';
 
 const deck = (k) => expandDeck(PRESET_DECKS[k].cards);
 
@@ -95,17 +95,88 @@ test('AI plays complete games cleanly at all 3 difficulties across all 7 decks',
   }
 });
 
-test('trained neural weights are valid and evaluate game states in [-1, 1]', () => {
+test('trained hybrid neural weights are valid and evaluate game states cleanly', () => {
   assert.ok(AI_WEIGHTS.trainedGames >= 1000, 'weights should come from self-play training');
   for (const tier of ['easy', 'medium', 'hard']) {
     const net = unpackNet(AI_WEIGHTS[tier]);
-    assert.equal(net.wLin.length, NUM_FEATURES);
+    assert.equal(net.tac.length, NUM_TAC_WEIGHTS);
+    assert.ok(Array.from(net.tac).every((w) => w > 0), `${tier} tactical weights must stay strictly positive`);
     assert.equal(net.w1.length, NUM_FEATURES * HIDDEN_SIZE);
     assert.equal(net.b1.length, HIDDEN_SIZE);
     assert.equal(net.w2.length, HIDDEN_SIZE);
+    assert.equal(net.resScale.length, 1);
     const s = rigged({ a: 'charizard', b: 'squirtle', turn: 5 });
-    const v = evaluateState(s, 0, net);
-    assert.ok(Number.isFinite(v) && v >= -1 && v <= 1);
+    const raw = evaluateState(s, 0, net);
+    const prob = evaluateWinValue(s, 0, net);
+    assert.ok(Number.isFinite(raw));
+    assert.ok(Number.isFinite(prob) && prob >= -1 && prob <= 1);
+  }
+});
+
+test('Medium and Hard AI play Cynthia on a dead 6-card hand with no Energy', () => {
+  for (const diff of ['medium', 'hard']) {
+    const s = rigged({ a: 'charmander', b: 'squirtle', turn: 4 });
+    const cynthia = putCard(s, 'cynthia');
+    // 6 cards in hand, none immediately useful (Stage 1/2 evolutions for missing Basics + Potion on full-HP Active)
+    s.players[0].hand = [
+      cynthia,
+      putCard(s, 'blastoise'),
+      putCard(s, 'venusaur'),
+      putCard(s, 'dragonite'),
+      putCard(s, 'potion'),
+      putCard(s, 'potion'),
+    ];
+    const a = chooseAiAction(s, 0, diff);
+    assert.equal(a.type, 'playTrainer', `${diff} should play Cynthia to unbrick a dead hand`);
+    assert.equal(a.uid, cynthia);
+  }
+});
+
+test('Medium and Hard AI attach Energy before playing Professor\'s Research', () => {
+  for (const diff of ['medium', 'hard']) {
+    const s = rigged({ a: 'charmander', b: 'bulbasaur', turn: 4 });
+    const fire = putCard(s, 'energy-fire');
+    const prof = putCard(s, 'professors-research');
+    s.players[0].hand = [prof, fire];
+    const a = chooseAiAction(s, 0, diff);
+    assert.equal(a.type, 'attachEnergy', `${diff} should attach Energy before discarding hand to Professor's Research`);
+    assert.equal(a.uid, fire);
+  }
+});
+
+test('Medium and Hard AI take Charizard Fire Spin KO instead of stalling', () => {
+  for (const diff of ['medium', 'hard']) {
+    const s = rigged({ a: 'charizard', b: 'raichu', turn: 6 });
+    s.players[0].active.energy = [
+      putCard(s, 'energy-fire'), putCard(s, 'energy-fire'),
+      putCard(s, 'energy-fire'), putCard(s, 'energy-fire'),
+    ];
+    s.players[1].bench = [{
+      uid: putCard(s, 'pikachu'), stack: [], energy: [], damage: 0,
+      special: null, poisoned: false, burned: false,
+      playedTurn: 0, evolvedTurn: -1, abilityTurn: -1, shieldTurn: -1, noAttackTurn: -1, paraTurn: -1,
+    }];
+    const a = chooseAiAction(s, 0, diff);
+    assert.equal(a.type, 'attack', `${diff} should KO Raichu with Fire Spin instead of passing`);
+    assert.equal(a.index, 0);
+  }
+});
+
+test('Medium and Hard AI choose guaranteed Ice Beam KO over Sing', () => {
+  for (const diff of ['medium', 'hard']) {
+    const s = rigged({ a: 'lapras', b: 'mew', turn: 6 });
+    s.players[0].active.energy = [
+      putCard(s, 'energy-water'), putCard(s, 'energy-water'), putCard(s, 'energy-water'),
+    ];
+    s.players[1].active.damage = 20; // Mew has 80 HP -> 60 HP remaining; Ice Beam deals 60 (guaranteed KO), Sing deals 0
+    s.players[1].bench = [{
+      uid: putCard(s, 'abra'), stack: [], energy: [], damage: 0,
+      special: null, poisoned: false, burned: false,
+      playedTurn: 0, evolvedTurn: -1, abilityTurn: -1, shieldTurn: -1, noAttackTurn: -1, paraTurn: -1,
+    }];
+    const a = chooseAiAction(s, 0, diff);
+    assert.equal(a.type, 'attack', `${diff} should attack for guaranteed KO`);
+    assert.equal(a.index, 1, `${diff} should pick Ice Beam (index 1) over Sing (index 0)`);
   }
 });
 

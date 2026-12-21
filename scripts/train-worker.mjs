@@ -1,5 +1,5 @@
-// Persistent worker thread for AlphaZero-style self-play data generation
-// and paired mirror-match evaluation (including head-to-head vs v2 baseline!).
+// Persistent worker thread for Hybrid Tactical + Neural Residual self-play
+// and paired mirror-match evaluation (including head-to-head vs old v2 Champion!).
 import { parentPort } from 'node:worker_threads';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { PRESET_DECKS, expandDeck } from '../shared/cards.js';
 import { applyAction, createGame, legalActions } from '../shared/engine.js';
 import { chooseAiAction } from '../shared/ai.js';
-import { NUM_FEATURES, extractFeatures, forwardNet, unpackNet } from '../shared/value-net.js';
+import { NUM_FEATURES, NUM_TAC_WEIGHTS, extractEvalBundle, forwardNet, unpackNet } from '../shared/value-net.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DECK_KEYS = Object.keys(PRESET_DECKS);
@@ -20,12 +20,12 @@ if (existsSync(v2Path)) {
   v2Chooser = mod.chooseAiAction;
 }
 
-/** Generate full self-play trajectories and pack (features, TD-lambda targets, weights) into transferable Float32Arrays. */
 function generateSelfPlay({ weights, games, seedBase, cfg, lambda = 0.80, mcBlend = 0.55 }) {
   const net = unpackNet(weights);
   const runCfg = { ...cfg, net };
 
   const featChunks = [];
+  const tacChunks = [];
   const tgtList = [];
   const wtList = [];
   let finished = 0;
@@ -49,9 +49,9 @@ function generateSelfPlay({ weights, games, seedBase, cfg, lambda = 0.80, mcBlen
       if (s.phase === 'playing' && !s.prompts.length && s.turn !== lastTurn) {
         lastTurn = s.turn;
         for (const side of [0, 1]) {
-          const feat = extractFeatures(s, side);
-          const val = forwardNet(net, feat);
-          traj[side].push({ feat, val });
+          const { feat, tac } = extractEvalBundle(s, side);
+          const val = forwardNet(net, feat, tac);
+          traj[side].push({ feat, tac, val });
         }
       }
       const act = chooseAiAction(s, p, 'hard', runCfg);
@@ -74,6 +74,7 @@ function generateSelfPlay({ weights, games, seedBase, cfg, lambda = 0.80, mcBlen
         const target = mcBlend * z + (1 - mcBlend) * G;
         const recency = 0.5 + 0.5 * ((t + 1) / Math.max(1, list.length));
         featChunks.push(list[t].feat);
+        tacChunks.push(list[t].tac);
         tgtList.push(target);
         wtList.push(recency);
         G = (1 - lambda) * list[t].val + lambda * G;
@@ -83,17 +84,19 @@ function generateSelfPlay({ weights, games, seedBase, cfg, lambda = 0.80, mcBlen
 
   const n = tgtList.length;
   const features = new Float32Array(n * NUM_FEATURES);
+  const tacs = new Float32Array(n * NUM_TAC_WEIGHTS);
   const targets = new Float32Array(n);
   const sampleWeights = new Float32Array(n);
   for (let i = 0; i < n; i++) {
     features.set(featChunks[i], i * NUM_FEATURES);
+    tacs.set(tacChunks[i], i * NUM_TAC_WEIGHTS);
     targets[i] = tgtList[i];
     sampleWeights[i] = wtList[i];
   }
 
   return {
-    res: { features, targets, sampleWeights, count: n, finished, totalTurns },
-    transfer: [features.buffer, targets.buffer, sampleWeights.buffer],
+    res: { features, tacs, targets, sampleWeights, count: n, finished, totalTurns },
+    transfer: [features.buffer, tacs.buffer, targets.buffer, sampleWeights.buffer],
   };
 }
 
@@ -104,7 +107,6 @@ function randomBotAction(s, p) {
   return acts[Math.floor(Math.random() * acts.length)];
 }
 
-/** Play paired mirror games between player A and player B (swapping seats on identical seeds). */
 function evalMatchupBatch({ playerA, playerB, pairs, seedBase }) {
   const netA = playerA.weights ? unpackNet(playerA.weights) : null;
   const netB = playerB.weights ? unpackNet(playerB.weights) : null;

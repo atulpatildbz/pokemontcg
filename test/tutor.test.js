@@ -55,3 +55,57 @@ test('Tutor Mode recommends legal moves with plain-English explanations across f
     assert.ok(sawSetup && sawTurn && sawPrompt && sawOppWait, 'Should exercise setup, main turn, prompt, and opponent wait');
   }
 });
+
+test('Tutor Mode recommends and explains a 3-step winning combo (Attach -> Retreat -> Lethal KO)', () => {
+  let s = structuredClone(createGame({
+    seed: 19,
+    players: [{ name: 'Learner', deck: deck('pikachu') }, { name: 'Bro', deck: deck('blastoise') }],
+  }));
+  const put = (id) => { const uid = `t${++s.uidSeq}`; s.cards[uid] = id; return uid; };
+  for (const p of [0, 1]) {
+    s.players[p].setupDone = true;
+    s.players[p].hand = [];
+    s.players[p].bench = [];
+  }
+  s.phase = 'playing';
+  s.turn = 5;
+  s.current = 0;
+  s.players[0].prizes = s.players[0].prizes.slice(0, 1);
+  s.players[0].active = {
+    uid: put('scyther'), stack: [], energy: [], damage: 0,
+    special: null, poisoned: false, burned: false,
+    playedTurn: 0, evolvedTurn: -1, abilityTurn: -1, shieldTurn: -1, noAttackTurn: -1, paraTurn: -1,
+  };
+  s.players[0].bench = [{
+    uid: put('pikachu'), stack: [], energy: [put('energy-lightning')], damage: 0,
+    special: null, poisoned: false, burned: false,
+    playedTurn: 0, evolvedTurn: -1, abilityTurn: -1, shieldTurn: -1, noAttackTurn: -1, paraTurn: -1,
+  }];
+  const en = put('energy-lightning');
+  s.players[0].hand = [en];
+  s.players[1].active = {
+    uid: put('squirtle'), stack: [], energy: [], damage: 0,
+    special: null, poisoned: false, burned: false,
+    playedTurn: 0, evolvedTurn: -1, abilityTurn: -1, shieldTurn: -1, noAttackTurn: -1, paraTurn: -1,
+  };
+  s.players[1].bench = [{
+    uid: put('lapras'), stack: [], energy: [], damage: 0,
+    special: null, poisoned: false, burned: false,
+    playedTurn: 0, evolvedTurn: -1, abilityTurn: -1, shieldTurn: -1, noAttackTurn: -1, paraTurn: -1,
+  }];
+
+  const advice = getTutorAdvice(viewFor(s, 0));
+  assert.ok(['attachEnergy', 'retreat'].includes(advice.best.action.type), `Expected winning combo starter, got ${advice.best.action.type}`);
+  assert.match(advice.best.reason, /Winning combo/i, 'Tutor should call out the multi-step winning combo');
+  assert.match(advice.best.reason, /→/, 'Tutor should show the chained combo steps');
+
+  // Follow Tutor's step-by-step recommendations and verify it wins this exact turn!
+  for (let i = 0; i < 6 && s.phase !== 'gameover' && s.current === 0; i++) {
+    const stepAdvice = getTutorAdvice(viewFor(s, 0));
+    const r = applyAction(s, 0, stepAdvice.best.action);
+    assert.ok(r.ok, r.error);
+    s = r.state;
+  }
+  assert.equal(s.phase, 'gameover', 'Following Tutor recommendations should win the game this turn');
+  assert.equal(s.winner, 0);
+});
